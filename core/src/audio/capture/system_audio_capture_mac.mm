@@ -6,8 +6,10 @@
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
+#include <algorithm>
 #include <atomic>
-#include <mutex>
+#include <cstdint>
+#include <vector>
 
 #include "log.hpp"
 
@@ -28,33 +30,65 @@
         return;
     }
 
-    CMBlockBufferRef blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer);
-    if (!blockBuffer) {
-        return;
-    }
-
-    size_t totalLength = 0;
-    char* dataPointer = nullptr;
-    OSStatus status = CMBlockBufferGetDataPointer(blockBuffer, 0, nullptr,
-        &totalLength, &dataPointer);
-    if (status != kCMBlockBufferNoErr || !dataPointer || totalLength == 0) {
-        return;
-    }
-
     const CMFormatDescriptionRef formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer);
-    if (!formatDesc) {
+    const AudioStreamBasicDescription* asbd = formatDesc
+        ? CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc)
+        : nullptr;
+    if (!asbd || asbd->mChannelsPerFrame == 0 || asbd->mBitsPerChannel != 32
+        || !(asbd->mFormatFlags & kAudioFormatFlagIsFloat)) {
+        return;
+    }
+    const size_t frames = static_cast<size_t>(CMSampleBufferGetNumSamples(sampleBuffer));
+    if (frames == 0) {
         return;
     }
 
-    const AudioStreamBasicDescription* asbd = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc);
-    if (!asbd) {
+    size_t listSize = 0;
+    if (CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sampleBuffer,
+            &listSize, nullptr, 0, nullptr, nullptr, 0, nullptr)
+        != noErr) {
+        return;
+    }
+    std::vector<uint8_t> listStorage(listSize);
+    auto* list = reinterpret_cast<AudioBufferList*>(listStorage.data());
+    CMBlockBufferRef retained = nullptr;
+    if (CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sampleBuffer,
+            nullptr, list, listSize, nullptr, nullptr,
+            kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &retained)
+        != noErr) {
         return;
     }
 
-    int channels = static_cast<int>(asbd->mChannelsPerFrame);
-    size_t frames = totalLength / (sizeof(float) * channels);
-
-    _callback(reinterpret_cast<const float*>(dataPointer), frames, channels);
+    // ScreenCaptureKit delivers one buffer per channel (non-interleaved);
+    // accept interleaved too and always hand on kChannels interleaved,
+    // repeating the last source channel when there are fewer.
+    const size_t channels = asbd->mChannelsPerFrame;
+    const bool planar = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    const size_t samplesPerBuffer = planar ? frames : frames * channels;
+    const size_t buffersNeeded = planar ? channels : 1;
+    bool complete = list->mNumberBuffers >= buffersNeeded;
+    for (size_t b = 0; complete && b < buffersNeeded; ++b) {
+        complete = list->mBuffers[b].mData != nullptr
+            && list->mBuffers[b].mDataByteSize >= samplesPerBuffer * sizeof(float);
+    }
+    if (complete) {
+        constexpr size_t kOut = static_cast<size_t>(SystemAudioCapture::kChannels);
+        std::vector<float> interleaved(frames * kOut);
+        for (size_t frame = 0; frame < frames; ++frame) {
+            for (size_t out = 0; out < kOut; ++out) {
+                const size_t channel = std::min(out, channels - 1);
+                const float* source = planar
+                    ? static_cast<const float*>(list->mBuffers[channel].mData) + frame
+                    : static_cast<const float*>(list->mBuffers[0].mData)
+                        + frame * channels + channel;
+                interleaved[frame * kOut + out] = *source;
+            }
+        }
+        _callback(interleaved.data(), frames, static_cast<int>(kOut));
+    }
+    if (retained) {
+        CFRelease(retained);
+    }
 }
 
 @end
@@ -105,7 +139,7 @@ public:
             config.capturesAudio = YES;
             config.excludesCurrentProcessAudio = YES;
             config.sampleRate = kSampleRate;
-            config.channelCount = 2;
+            config.channelCount = kChannels;
 
             config.width = 2;
             config.height = 2;
@@ -190,7 +224,6 @@ std::vector<AudioCaptureTarget> SystemAudioCapture::list_sinks()
 {
     return {};
 }
-
 
 std::unique_ptr<SystemAudioCapture> SystemAudioCapture::create()
 {

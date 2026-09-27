@@ -33,6 +33,31 @@ using PaContextPtr = std::unique_ptr<pa_context, PaContextDeleter>;
 using PaOperationPtr = std::unique_ptr<pa_operation, PaOperationDeleter>;
 using PaSimplePtr = std::unique_ptr<pa_simple, PaSimpleDeleter>;
 
+namespace {
+
+constexpr size_t kFramesPerRead = 960;
+constexpr uint32_t kFragmentBytes
+    = kFramesPerRead * SystemAudioCapture::kChannels * sizeof(float);
+
+// Float32 at the capture rate, one 20 ms fragment per read.
+struct CaptureSpec {
+    pa_sample_spec sample { };
+    pa_buffer_attr buffer { };
+};
+
+CaptureSpec make_capture_spec(uint32_t max_length)
+{
+    CaptureSpec spec;
+    spec.sample.format = PA_SAMPLE_FLOAT32LE;
+    spec.sample.rate = SystemAudioCapture::kSampleRate;
+    spec.sample.channels = SystemAudioCapture::kChannels;
+    spec.buffer.maxlength = max_length;
+    spec.buffer.fragsize = kFragmentBytes;
+    return spec;
+}
+
+}
+
 class SystemAudioCaptureLinux : public SystemAudioCapture {
 public:
     ~SystemAudioCaptureLinux() override { stop(); }
@@ -45,26 +70,15 @@ public:
 
         callback_ = std::move(cb);
 
-        pa_sample_spec spec { };
-        spec.format = PA_SAMPLE_FLOAT32LE;
-        spec.rate = kSampleRate;
-        spec.channels = kChannels;
-
-        constexpr uint32_t kFragFrames = kFramesPerRead;
-        constexpr uint32_t kFragBytes = kFragFrames * kChannels * sizeof(float);
-
-        pa_buffer_attr attr { };
-        attr.maxlength = kFragBytes * 4;
-        attr.fragsize = kFragBytes;
-
+        const auto spec = make_capture_spec(kFragmentBytes * 4);
         const std::string source = target_id.empty()
             ? std::string("@DEFAULT_MONITOR@")
             : target_id + ".monitor";
 
         int error = 0;
         pa_.reset(pa_simple_new(nullptr, "driscord", PA_STREAM_RECORD,
-            source.c_str(), "screen_audio", &spec, nullptr,
-            &attr, &error));
+            source.c_str(), "screen_audio", &spec.sample, nullptr,
+            &spec.buffer, &error));
 
         if (!pa_) {
             LOG_ERROR() << "pa_simple_new failed: " << pa_strerror(error);
@@ -118,19 +132,11 @@ private:
 
 bool SystemAudioCapture::available()
 {
-    pa_sample_spec spec { };
-    spec.format = PA_SAMPLE_FLOAT32LE;
-    spec.rate = kSampleRate;
-    spec.channels = 2;
-
-    pa_buffer_attr attr { };
-    attr.maxlength = static_cast<uint32_t>(-1);
-    attr.fragsize = 960 * 2 * sizeof(float);
-
+    const auto spec = make_capture_spec(static_cast<uint32_t>(-1));
     int error = 0;
     PaSimplePtr test { pa_simple_new(nullptr, "driscord_probe", PA_STREAM_RECORD,
-        "@DEFAULT_MONITOR@", "probe", &spec, nullptr,
-        &attr, &error) };
+        "@DEFAULT_MONITOR@", "probe", &spec.sample, nullptr,
+        &spec.buffer, &error) };
     return test != nullptr;
 }
 

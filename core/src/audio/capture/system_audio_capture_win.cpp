@@ -10,9 +10,9 @@
 
 #if __has_include(<audioclientactivationparams.h>)
 #include <audioclientactivationparams.h>
-#define DRIST_HAS_PROCESS_LOOPBACK 1
+#define DRISCORD_HAS_PROCESS_LOOPBACK 1
 #else
-#define DRIST_HAS_PROCESS_LOOPBACK 0
+#define DRISCORD_HAS_PROCESS_LOOPBACK 0
 #endif
 
 #include <atomic>
@@ -20,7 +20,7 @@
 
 #include "log.hpp"
 
-#if DRIST_HAS_PROCESS_LOOPBACK
+#if DRISCORD_HAS_PROCESS_LOOPBACK
 
 class LoopbackActivationHandler final
     : public IActivateAudioInterfaceCompletionHandler {
@@ -31,6 +31,9 @@ public:
     }
     ~LoopbackActivationHandler()
     {
+        if (activated_) {
+            activated_->Release();
+        }
         if (event_) {
             CloseHandle(event_);
         }
@@ -97,11 +100,11 @@ public:
         callback_ = std::move(cb);
 
         HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        co_initialized_ = SUCCEEDED(hr) || hr == S_FALSE;
+        co_initialized_ = SUCCEEDED(hr);
 
         bool initialized = false;
 
-#if DRIST_HAS_PROCESS_LOOPBACK
+#if DRISCORD_HAS_PROCESS_LOOPBACK
         initialized = try_process_loopback();
         if (initialized) {
             LOG_INFO()
@@ -111,6 +114,7 @@ public:
 
         if (!initialized) {
             if (!init_standard_loopback()) {
+                release_com();
                 return false;
             }
             LOG_INFO() << "system audio: using standard WASAPI loopback";
@@ -121,14 +125,14 @@ public:
         if (FAILED(hr)) {
             LOG_ERROR() << "GetService(IAudioCaptureClient) failed: " << std::hex
                         << hr;
-            cleanup_client();
+            release_com();
             return false;
         }
 
         hr = audio_client_->Start();
         if (FAILED(hr)) {
             LOG_ERROR() << "IAudioClient::Start failed: " << std::hex << hr;
-            cleanup_client();
+            release_com();
             return false;
         }
 
@@ -148,18 +152,13 @@ public:
             thread_.join();
         }
 
-        cleanup_client();
-
-        if (co_initialized_) {
-            CoUninitialize();
-            co_initialized_ = false;
-        }
+        release_com();
     }
 
     bool running() const override { return running_; }
 
 private:
-#if DRIST_HAS_PROCESS_LOOPBACK
+#if DRISCORD_HAS_PROCESS_LOOPBACK
     bool try_process_loopback()
     {
         AUDIOCLIENT_ACTIVATION_PARAMS params { };
@@ -275,6 +274,16 @@ private:
         return true;
     }
 
+    // Undoes start(): the clients, then this thread's COM initialisation.
+    void release_com()
+    {
+        cleanup_client();
+        if (co_initialized_) {
+            CoUninitialize();
+            co_initialized_ = false;
+        }
+    }
+
     void cleanup_client()
     {
         if (audio_client_) {
@@ -318,8 +327,8 @@ private:
                             kChannels);
                         ++silent_count_;
                     } else {
-                        if (first_audio_logged_ == 0) {
-                            first_audio_logged_ = 1;
+                        if (!first_audio_logged_) {
+                            first_audio_logged_ = true;
                             LOG_INFO() << "system audio: first non-silent buffer after "
                                        << silent_count_ << " silent buffers";
                         }
@@ -348,7 +357,7 @@ private:
     std::thread thread_;
     std::vector<float> silence_buf_;
     uint32_t silent_count_ = 0;
-    uint32_t first_audio_logged_ = 0;
+    bool first_audio_logged_ = false;
 };
 
 bool SystemAudioCapture::available()
