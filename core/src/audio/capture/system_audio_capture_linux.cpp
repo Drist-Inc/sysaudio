@@ -80,13 +80,14 @@ bool is_own_stream(const pa_proplist* properties)
 
 }
 
-// Shares what the other applications play on the target sink (the default
-// sink when none is named), leaving out Driscord's own playback — the voice
-// call and the streams being watched — so viewers do not hear themselves.
-// Every other application's sink input is recorded on its own through the
-// sink's monitor (pa_stream_set_monitor_stream) and the streams are mixed.
-// Streams that start, stop or move between sinks are followed through the
-// PulseAudio subscription; so is a change of default sink.
+// Shares what the other applications play — on every sink, or only on the
+// target sink when one is named — leaving out Driscord's own playback (the
+// voice call and the streams being watched) so viewers do not hear
+// themselves. Applications need not play on the default sink: EasyEffects,
+// for one, moves them all to its own. Every other application's sink input
+// is recorded on its own (pa_stream_set_monitor_stream) and the streams are
+// mixed. Streams that start, stop or move between sinks are followed through
+// the PulseAudio subscription.
 class SystemAudioCaptureLinux : public SystemAudioCapture {
 public:
     ~SystemAudioCaptureLinux() override { stop(); }
@@ -124,6 +125,7 @@ private:
     struct InputStream {
         SystemAudioCaptureLinux* owner = nullptr;
         uint32_t sink_input = PA_INVALID_INDEX;
+        uint32_t sink = PA_INVALID_INDEX;
         pa_stream* stream = nullptr;
     };
 
@@ -151,9 +153,7 @@ private:
         const bool ready = wait_until_ready() && resolve_target_blocking();
         if (ready) {
             pa_context_set_subscribe_callback(context_, &on_subscription, this);
-            unref(pa_context_subscribe(context_,
-                static_cast<pa_subscription_mask_t>(
-                    PA_SUBSCRIPTION_MASK_SINK_INPUT | PA_SUBSCRIPTION_MASK_SERVER),
+            unref(pa_context_subscribe(context_, PA_SUBSCRIPTION_MASK_SINK_INPUT,
                 nullptr, nullptr));
             scan_inputs();
         }
@@ -223,18 +223,14 @@ private:
 
     bool resolve_target_blocking()
     {
-        std::string sink = target_name_;
-        if (sink.empty()) {
-            if (!wait_for(pa_context_get_server_info(context_, &on_server_info, this))) {
-                return false;
-            }
-            sink = default_sink_;
+        if (target_name_.empty()) {
+            return true;
         }
-        if (sink.empty() || !wait_for(pa_context_get_sink_info_by_name(context_, sink.c_str(), &on_sink_info, this))) {
+        if (!wait_for(pa_context_get_sink_info_by_name(context_, target_name_.c_str(), &on_sink_info, this))) {
             return false;
         }
         if (sink_index_ == PA_INVALID_INDEX) {
-            LOG_ERROR() << "system audio: no sink named '" << sink << "'";
+            LOG_ERROR() << "system audio: no sink named '" << target_name_ << "'";
             return false;
         }
         return true;
@@ -248,13 +244,17 @@ private:
 
     void consider(const pa_sink_input_info& info)
     {
-        const bool wanted = info.sink == sink_index_ && !is_own_stream(info.proplist);
+        const bool wanted = !is_own_stream(info.proplist)
+            && (target_name_.empty() || info.sink == sink_index_);
         const auto found = inputs_.find(info.index);
-        if (wanted && found == inputs_.end()) {
-            open_stream(info.index);
-        } else if (!wanted && found != inputs_.end()) {
+        // PulseAudio ends a sink input's monitor stream when the input moves
+        // to another sink, so a moved input is recorded anew.
+        if (found != inputs_.end() && (!wanted || found->second->sink != info.sink)) {
             close_stream(*found->second);
             inputs_.erase(found);
+        }
+        if (wanted && !inputs_.contains(info.index)) {
+            open_stream(info.index, info.sink);
         }
     }
 
@@ -267,21 +267,22 @@ private:
         }
     }
 
-    void open_stream(uint32_t sink_input)
+    void open_stream(uint32_t sink_input, uint32_t sink)
     {
         const auto spec = make_capture_spec(static_cast<uint32_t>(-1));
         pa_stream* stream = pa_stream_new(context_, "screen_audio", &spec.sample, nullptr);
         if (!stream) {
             return;
         }
-        auto input = std::make_unique<InputStream>(
-            InputStream { .owner = this, .sink_input = sink_input, .stream = stream });
+        auto input = std::make_unique<InputStream>(InputStream {
+            .owner = this, .sink_input = sink_input, .sink = sink, .stream = stream });
         pa_stream_set_monitor_stream(stream, sink_input);
         pa_stream_set_read_callback(stream, &on_read, input.get());
-        const std::string monitor = std::to_string(monitor_index_);
         auto buffer = spec.buffer;
         buffer.fragsize = static_cast<uint32_t>(kMixFrames * kChannels * sizeof(float));
-        if (pa_stream_connect_record(stream, monitor.c_str(), &buffer,
+        // No device: the server records the monitor of the sink this input
+        // plays on (PulseAudio refuses any other; pipewire-pulse ignores it).
+        if (pa_stream_connect_record(stream, nullptr, &buffer,
                 static_cast<pa_stream_flags_t>(
                     PA_STREAM_DONT_MOVE | PA_STREAM_ADJUST_LATENCY))
             < 0) {
@@ -324,50 +325,13 @@ private:
         pa_threaded_mainloop_signal(static_cast<SystemAudioCaptureLinux*>(self)->loop_, 0);
     }
 
-    static void on_server_info(pa_context*, const pa_server_info* info, void* data)
-    {
-        auto* self = static_cast<SystemAudioCaptureLinux*>(data);
-        if (info && info->default_sink_name) {
-            self->default_sink_ = info->default_sink_name;
-        }
-        pa_threaded_mainloop_signal(self->loop_, 0);
-    }
-
     static void on_sink_info(pa_context*, const pa_sink_info* info, int eol, void* data)
     {
         auto* self = static_cast<SystemAudioCaptureLinux*>(data);
         if (eol == 0 && info) {
             self->sink_index_ = info->index;
-            self->monitor_index_ = info->monitor_source;
         }
         pa_threaded_mainloop_signal(self->loop_, 0);
-    }
-
-    // After the default sink changed: follow it and start over.
-    static void on_new_default_sink(pa_context*, const pa_sink_info* info, int eol, void* data)
-    {
-        auto* self = static_cast<SystemAudioCaptureLinux*>(data);
-        if (eol != 0 || !info || info->index == self->sink_index_) {
-            return;
-        }
-        self->sink_index_ = info->index;
-        self->monitor_index_ = info->monitor_source;
-        for (auto& [_, input] : self->inputs_) {
-            self->close_stream(*input);
-        }
-        self->inputs_.clear();
-        self->scan_inputs();
-    }
-
-    static void on_server_change(pa_context* context, const pa_server_info* info, void* data)
-    {
-        auto* self = static_cast<SystemAudioCaptureLinux*>(data);
-        if (!info || !info->default_sink_name || self->default_sink_ == info->default_sink_name) {
-            return;
-        }
-        self->default_sink_ = info->default_sink_name;
-        unref(pa_context_get_sink_info_by_name(
-            context, info->default_sink_name, &on_new_default_sink, self));
     }
 
     static void on_sink_input(pa_context*, const pa_sink_input_info* info, int eol, void* data)
@@ -383,12 +347,6 @@ private:
         auto* self = static_cast<SystemAudioCaptureLinux*>(data);
         const auto facility = event & PA_SUBSCRIPTION_EVENT_FACILITY_MASK;
         const auto type = event & PA_SUBSCRIPTION_EVENT_TYPE_MASK;
-        if (facility == PA_SUBSCRIPTION_EVENT_SERVER) {
-            if (self->target_name_.empty()) {
-                unref(pa_context_get_server_info(context, &on_server_change, self));
-            }
-            return;
-        }
         if (facility != PA_SUBSCRIPTION_EVENT_SINK_INPUT) {
             return;
         }
@@ -428,9 +386,8 @@ private:
     // Touched on the mainloop thread, or under its lock.
     pa_threaded_mainloop* loop_ = nullptr;
     pa_context* context_ = nullptr;
-    std::string default_sink_;
+    // The target sink; unset when every sink is shared.
     uint32_t sink_index_ = PA_INVALID_INDEX;
-    uint32_t monitor_index_ = PA_INVALID_INDEX;
     std::unordered_map<uint32_t, std::unique_ptr<InputStream>> inputs_;
 };
 
