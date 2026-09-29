@@ -4,23 +4,23 @@
 
 // clang-format off
 #include <windows.h>
+#include <objidl.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 // clang-format on
 
-#if __has_include(<audioclientactivationparams.h>)
-#include <audioclientactivationparams.h>
-#define DRISCORD_HAS_PROCESS_LOOPBACK 1
-#else
-#define DRISCORD_HAS_PROCESS_LOOPBACK 0
+// Process loopback is what keeps Driscord's own playback (the call, watched
+// streams) out of a share; without it viewers hear themselves. The Windows
+// SDK has had this header since 10.0.20348.
+#if !__has_include(<audioclientactivationparams.h>)
+#error "audioclientactivationparams.h is missing: use a Windows SDK >= 10.0.20348"
 #endif
+#include <audioclientactivationparams.h>
 
 #include <atomic>
 #include <thread>
 
 #include "log.hpp"
-
-#if DRISCORD_HAS_PROCESS_LOOPBACK
 
 class LoopbackActivationHandler final
     : public IActivateAudioInterfaceCompletionHandler {
@@ -53,7 +53,9 @@ public:
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
     {
-        if (riid == __uuidof(IUnknown) || riid == __uuidof(IActivateAudioInterfaceCompletionHandler)) {
+        // ActivateAudioInterfaceAsync refuses a handler that is not agile.
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IAgileObject)
+            || riid == __uuidof(IActivateAudioInterfaceCompletionHandler)) {
             *ppv = static_cast<IActivateAudioInterfaceCompletionHandler*>(this);
             AddRef();
             return S_OK;
@@ -84,8 +86,6 @@ private:
     IUnknown* activated_ = nullptr;
 };
 
-#endif
-
 class SystemAudioCaptureWin : public SystemAudioCapture {
 public:
     ~SystemAudioCaptureWin() override { stop(); }
@@ -102,22 +102,17 @@ public:
         HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         co_initialized_ = SUCCEEDED(hr);
 
-        bool initialized = false;
-
-#if DRISCORD_HAS_PROCESS_LOOPBACK
-        initialized = try_process_loopback();
-        if (initialized) {
+        if (try_process_loopback()) {
             LOG_INFO()
                 << "system audio: using process loopback exclusion (self excluded)";
-        }
-#endif
-
-        if (!initialized) {
+        } else {
             if (!init_standard_loopback()) {
                 release_com();
                 return false;
             }
-            LOG_INFO() << "system audio: using standard WASAPI loopback";
+            LOG_WARNING() << "system audio: process loopback is unavailable "
+                             "(Windows 10 20348 or newer needed); sharing the "
+                             "whole output device, so viewers hear Driscord too";
         }
 
         hr = audio_client_->GetService(__uuidof(IAudioCaptureClient),
@@ -158,7 +153,6 @@ public:
     bool running() const override { return running_; }
 
 private:
-#if DRISCORD_HAS_PROCESS_LOOPBACK
     bool try_process_loopback()
     {
         AUDIOCLIENT_ACTIVATION_PARAMS params { };
@@ -215,9 +209,8 @@ private:
             return false;
         }
 
-        return init_client(0);
+        return init_client(AUDCLNT_STREAMFLAGS_LOOPBACK);
     }
-#endif
 
     bool init_standard_loopback()
     {
