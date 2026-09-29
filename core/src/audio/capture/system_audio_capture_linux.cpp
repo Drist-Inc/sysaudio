@@ -13,9 +13,9 @@
 #include <unordered_map>
 
 #include <pulse/error.h>
-#include <unistd.h>
 #include <pulse/pulseaudio.h>
 #include <pulse/simple.h>
+#include <unistd.h>
 
 #include "log.hpp"
 
@@ -230,8 +230,7 @@ private:
             }
             sink = default_sink_;
         }
-        if (sink.empty() || !wait_for(pa_context_get_sink_info_by_name(
-                                context_, sink.c_str(), &on_sink_info, this))) {
+        if (sink.empty() || !wait_for(pa_context_get_sink_info_by_name(context_, sink.c_str(), &on_sink_info, this))) {
             return false;
         }
         if (sink_index_ == PA_INVALID_INDEX) {
