@@ -406,9 +406,27 @@ std::unique_ptr<SystemAudioCapture> SystemAudioCapture::create()
     return std::make_unique<SystemAudioCaptureLinux>();
 }
 
+// How long a listing waits for the sound server, which may hang (a Bluetooth
+// profile switching, a stuck pipewire-pulse) while the share dialog waits.
+constexpr auto kPaEnumerateTimeout = std::chrono::seconds(3);
+
+// One round of the loop, waiting no later than `deadline`; false once it
+// has passed or the loop failed.
+static bool pa_iterate_until(pa_mainloop* ml, std::chrono::steady_clock::time_point deadline)
+{
+    const auto left = std::chrono::duration_cast<std::chrono::microseconds>(
+        deadline - std::chrono::steady_clock::now());
+    if (left.count() <= 0) {
+        return false;
+    }
+    return pa_mainloop_prepare(ml, static_cast<int>(left.count())) >= 0
+        && pa_mainloop_poll(ml) >= 0 && pa_mainloop_dispatch(ml) >= 0;
+}
+
 template <typename F>
 static bool pa_enumerate(const char* ctx_name, F&& issue_op)
 {
+    const auto deadline = std::chrono::steady_clock::now() + kPaEnumerateTimeout;
     PaMainloopPtr ml { pa_mainloop_new() };
     if (!ml) {
         LOG_ERROR() << "pa_mainloop_new failed";
@@ -437,7 +455,10 @@ static bool pa_enumerate(const char* ctx_name, F&& issue_op)
                         << pa_strerror(pa_context_errno(ctx.get()));
             return false;
         }
-        pa_mainloop_iterate(ml.get(), 1, nullptr);
+        if (!pa_iterate_until(ml.get(), deadline)) {
+            LOG_WARNING() << "PulseAudio did not answer in time; no audio targets listed";
+            return false;
+        }
     }
 
     PaOperationPtr op { issue_op(ctx.get()) };
@@ -447,7 +468,11 @@ static bool pa_enumerate(const char* ctx_name, F&& issue_op)
     }
 
     while (pa_operation_get_state(op.get()) == PA_OPERATION_RUNNING) {
-        pa_mainloop_iterate(ml.get(), 1, nullptr);
+        if (!pa_iterate_until(ml.get(), deadline)) {
+            LOG_WARNING() << "PulseAudio did not list in time; the audio target list is partial";
+            pa_operation_cancel(op.get());
+            return false;
+        }
     }
 
     return true;
