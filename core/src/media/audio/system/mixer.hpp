@@ -9,15 +9,6 @@
 #include <mutex>
 #include <unordered_map>
 
-// Mixes several interleaved float streams of the capture format that arrive
-// on their own schedules — one per application whose audio is shared — into
-// one stream pulled at a steady rate.
-//
-// Each source buffers until it holds `prebuffer_frames`, so the jitter of
-// its deliveries does not reach the mix, and keeps at most `max_frames`
-// (the oldest are dropped) so a source whose clock runs ahead cannot build
-// up delay. A source that runs dry contributes silence and buffers anew.
-// Thread-safe: sources push from their own threads, one reader pulls.
 class SystemAudioMixer final {
 public:
     using SourceId = uint32_t;
