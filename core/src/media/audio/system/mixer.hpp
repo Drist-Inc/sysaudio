@@ -53,7 +53,6 @@ public:
         return sources_.size();
     }
 
-    // Writes `frames` mixed frames to `out`, silence where no source plays.
     void pull(float* out, size_t frames)
     {
         const size_t samples = frames * kChannels;
