@@ -1,6 +1,6 @@
 #pragma once
 
-#include "audio/capture/system_audio_capture.hpp"
+#include "media/audio/system/capture.hpp"
 
 #include <algorithm>
 #include <cstddef>

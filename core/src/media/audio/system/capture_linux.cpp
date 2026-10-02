@@ -1,8 +1,8 @@
-#include "system_audio_capture.hpp"
+#include "media/audio/system/capture.hpp"
 
 #ifdef __linux__
 
-#include "audio/capture/system_audio_mixer.hpp"
+#include "media/audio/system/mixer.hpp"
 
 #include <array>
 #include <atomic>
