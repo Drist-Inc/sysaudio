@@ -2,6 +2,7 @@
 
 #ifdef __linux__
 
+#include "media/audio/format.hpp"
 #include "media/audio/system/mixer.hpp"
 
 #include <array>
@@ -43,11 +44,14 @@ using PaSimplePtr = std::unique_ptr<pa_simple, PaSimpleDeleter>;
 
 namespace {
 
-constexpr size_t kFramesPerRead = 960;
-constexpr uint32_t kFragmentBytes
-    = kFramesPerRead * SystemAudioCapture::kChannels * sizeof(float);
+using driscord::media::kFrameDuration;
+using driscord::media::kFramesPer10ms;
+using driscord::media::kSampleRateHz;
+using driscord::media::kSystemAudioChannels;
 
-// Float32 at the capture rate, one 20 ms fragment per read.
+constexpr size_t kFrameBytes = kSystemAudioChannels * sizeof(float);
+
+// Float32 in the call's format, one 10 ms fragment per read.
 struct CaptureSpec {
     pa_sample_spec sample { };
     pa_buffer_attr buffer { };
@@ -57,18 +61,17 @@ CaptureSpec make_capture_spec(uint32_t max_length)
 {
     CaptureSpec spec;
     spec.sample.format = PA_SAMPLE_FLOAT32LE;
-    spec.sample.rate = SystemAudioCapture::kSampleRate;
-    spec.sample.channels = SystemAudioCapture::kChannels;
+    spec.sample.rate = static_cast<uint32_t>(kSampleRateHz);
+    spec.sample.channels = static_cast<uint8_t>(kSystemAudioChannels);
     spec.buffer.maxlength = max_length;
-    spec.buffer.fragsize = kFragmentBytes;
+    spec.buffer.fragsize = static_cast<uint32_t>(kFramesPer10ms * kFrameBytes);
     return spec;
 }
 
 // The mix is pulled every 10 ms; each application's stream buffers 20 ms
 // against delivery jitter and never holds more than 200 ms.
-constexpr size_t kMixFrames = SystemAudioCapture::kSampleRate / 100;
-constexpr size_t kPrebufferFrames = 2 * kMixFrames;
-constexpr size_t kMaxBufferedFrames = 20 * kMixFrames;
+constexpr size_t kPrebufferFrames = 2 * kFramesPer10ms;
+constexpr size_t kMaxBufferedFrames = 20 * kFramesPer10ms;
 
 bool is_own_stream(const pa_proplist* properties)
 {
@@ -278,11 +281,9 @@ private:
             .owner = this, .sink_input = sink_input, .sink = sink, .stream = stream });
         pa_stream_set_monitor_stream(stream, sink_input);
         pa_stream_set_read_callback(stream, &on_read, input.get());
-        auto buffer = spec.buffer;
-        buffer.fragsize = static_cast<uint32_t>(kMixFrames * kChannels * sizeof(float));
         // No device: the server records the monitor of the sink this input
         // plays on (PulseAudio refuses any other; pipewire-pulse ignores it).
-        if (pa_stream_connect_record(stream, nullptr, &buffer,
+        if (pa_stream_connect_record(stream, nullptr, &spec.buffer,
                 static_cast<pa_stream_flags_t>(
                     PA_STREAM_DONT_MOVE | PA_STREAM_ADJUST_LATENCY))
             < 0) {
@@ -308,14 +309,14 @@ private:
 
     void mix_loop()
     {
-        std::array<float, kMixFrames * kChannels> mixed { };
+        std::array<float, kFramesPer10ms * kSystemAudioChannels> mixed { };
         auto next = std::chrono::steady_clock::now();
         while (running_) {
-            next += std::chrono::milliseconds(10);
+            next += kFrameDuration;
             std::this_thread::sleep_until(next);
-            mixer_.pull(mixed.data(), kMixFrames);
+            mixer_.pull(mixed.data(), kFramesPer10ms);
             if (callback_) {
-                callback_(mixed.data(), kMixFrames, kChannels);
+                callback_(mixed.data(), kFramesPer10ms, kSystemAudioChannels);
             }
         }
     }
@@ -370,8 +371,7 @@ private:
             // A hole in the stream carries no data but is dropped all the same.
             if (samples) {
                 input->owner->mixer_.push(input->sink_input,
-                    static_cast<const float*>(samples),
-                    bytes / (sizeof(float) * kChannels));
+                    static_cast<const float*>(samples), bytes / kFrameBytes);
             }
             pa_stream_drop(stream);
         }

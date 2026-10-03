@@ -6,6 +6,8 @@
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
+#include "media/audio/format.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -17,7 +19,10 @@
 @property (nonatomic, assign) SystemAudioCapture::AudioCallback callback;
 @end
 
-@implementation DRAudioStreamOutput
+@implementation DRAudioStreamOutput {
+    std::vector<uint8_t> _listStorage;
+    std::vector<float> _interleaved;
+}
 
 - (void)stream:(SCStream*)stream
     didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
@@ -49,8 +54,8 @@
         != noErr) {
         return;
     }
-    std::vector<uint8_t> listStorage(listSize);
-    auto* list = reinterpret_cast<AudioBufferList*>(listStorage.data());
+    _listStorage.resize(listSize);
+    auto* list = reinterpret_cast<AudioBufferList*>(_listStorage.data());
     CMBlockBufferRef retained = nullptr;
     if (CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sampleBuffer,
             nullptr, list, listSize, nullptr, nullptr,
@@ -60,8 +65,8 @@
     }
 
     // ScreenCaptureKit delivers one buffer per channel (non-interleaved);
-    // accept interleaved too and always hand on kChannels interleaved,
-    // repeating the last source channel when there are fewer.
+    // accept interleaved too and always hand on the call's channels
+    // interleaved, repeating the last source channel when there are fewer.
     const size_t channels = asbd->mChannelsPerFrame;
     const bool planar = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
     const size_t samplesPerBuffer = planar ? frames : frames * channels;
@@ -72,8 +77,8 @@
             && list->mBuffers[b].mDataByteSize >= samplesPerBuffer * sizeof(float);
     }
     if (complete) {
-        constexpr size_t kOut = static_cast<size_t>(SystemAudioCapture::kChannels);
-        std::vector<float> interleaved(frames * kOut);
+        constexpr size_t kOut = driscord::media::kSystemAudioChannels;
+        _interleaved.resize(frames * kOut);
         for (size_t frame = 0; frame < frames; ++frame) {
             for (size_t out = 0; out < kOut; ++out) {
                 const size_t channel = std::min(out, channels - 1);
@@ -81,10 +86,10 @@
                     ? static_cast<const float*>(list->mBuffers[channel].mData) + frame
                     : static_cast<const float*>(list->mBuffers[0].mData)
                         + frame * channels + channel;
-                interleaved[frame * kOut + out] = *source;
+                _interleaved[frame * kOut + out] = *source;
             }
         }
-        _callback(interleaved.data(), frames, static_cast<int>(kOut));
+        _callback(_interleaved.data(), frames, kOut);
     }
     if (retained) {
         CFRelease(retained);
@@ -95,7 +100,22 @@
 
 class SystemAudioCaptureMac : public SystemAudioCapture {
 public:
-    ~SystemAudioCaptureMac() override { stop(); }
+    // Serial: the output's buffers and the callback behind it take one
+    // sample buffer at a time.
+    SystemAudioCaptureMac()
+        : audio_queue_(dispatch_queue_create("driscord.system-audio",
+              dispatch_queue_attr_make_with_qos_class(
+                  DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)))
+    {
+    }
+
+    ~SystemAudioCaptureMac() override
+    {
+        stop();
+#if !__has_feature(objc_arc)
+        dispatch_release(audio_queue_);
+#endif
+    }
 
     bool start(const std::string& target_id, AudioCallback cb) override
     {
@@ -138,8 +158,8 @@ public:
             SCStreamConfiguration* config = [[SCStreamConfiguration alloc] init];
             config.capturesAudio = YES;
             config.excludesCurrentProcessAudio = YES;
-            config.sampleRate = kSampleRate;
-            config.channelCount = kChannels;
+            config.sampleRate = driscord::media::kSampleRateHz;
+            config.channelCount = static_cast<NSInteger>(driscord::media::kSystemAudioChannels);
 
             config.width = 2;
             config.height = 2;
@@ -154,8 +174,7 @@ public:
             NSError* addErr = nil;
             [capture->stream_ addStreamOutput:capture->output_
                                          type:SCStreamOutputTypeAudio
-                           sampleHandlerQueue:dispatch_get_global_queue(
-                                                  DISPATCH_QUEUE_PRIORITY_HIGH, 0)
+                           sampleHandlerQueue:capture->audio_queue_
                                         error:&addErr];
             if (addErr) {
                 LOG_ERROR() << "addStreamOutput error: "
@@ -208,6 +227,7 @@ public:
 private:
     AudioCallback callback_;
     std::atomic<bool> running_ { false };
+    dispatch_queue_t audio_queue_ = nullptr;
     SCStream* stream_ = nil;
     DRAudioStreamOutput* output_ = nil;
 };

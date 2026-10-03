@@ -1,23 +1,23 @@
 #pragma once
 
-#include "media/audio/system/capture.hpp"
+#include "media/audio/format.hpp"
+#include "media/audio/primed_ring.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <mutex>
+#include <span>
 #include <unordered_map>
 
 class SystemAudioMixer final {
 public:
     using SourceId = uint32_t;
-    static constexpr size_t kChannels
-        = static_cast<size_t>(SystemAudioCapture::kChannels);
 
     SystemAudioMixer(size_t prebuffer_frames, size_t max_frames)
-        : prebuffer_samples_(prebuffer_frames * kChannels)
-        , max_samples_(std::max(max_frames, prebuffer_frames) * kChannels)
+        : prebuffer_samples_(prebuffer_frames * driscord::media::kSystemAudioChannels)
+        , max_samples_(std::max(max_frames, prebuffer_frames)
+              * driscord::media::kSystemAudioChannels)
     {
     }
 
@@ -27,18 +27,10 @@ public:
             return;
         }
         std::scoped_lock lock(mutex_);
-        auto& buffer = sources_[source];
-        buffer.samples.insert(
-            buffer.samples.end(), samples, samples + frames * kChannels);
-        if (buffer.samples.size() > max_samples_) {
-            buffer.samples.erase(buffer.samples.begin(),
-                buffer.samples.begin()
-                    + static_cast<std::ptrdiff_t>(
-                        buffer.samples.size() - max_samples_));
-        }
-        if (buffer.samples.size() >= prebuffer_samples_) {
-            buffer.playing = true;
-        }
+        const auto [found, _] = sources_.try_emplace(
+            source, max_samples_, max_samples_, prebuffer_samples_);
+        found->second.push(std::span<const float>(
+            samples, frames * driscord::media::kSystemAudioChannels));
     }
 
     void remove(SourceId source)
@@ -55,36 +47,22 @@ public:
 
     void pull(float* out, size_t frames)
     {
-        const size_t samples = frames * kChannels;
+        const size_t samples = frames * driscord::media::kSystemAudioChannels;
         std::fill(out, out + samples, 0.0f);
         std::scoped_lock lock(mutex_);
         for (auto& [_, buffer] : sources_) {
-            if (!buffer.playing) {
-                continue;
-            }
-            const size_t take = std::min(samples, buffer.samples.size());
-            for (size_t i = 0; i < take; ++i) {
-                out[i] += buffer.samples[i];
-            }
-            buffer.samples.erase(buffer.samples.begin(),
-                buffer.samples.begin() + static_cast<std::ptrdiff_t>(take));
-            if (take < samples) {
-                buffer.playing = false;
-            }
-        }
-        for (size_t i = 0; i < samples; ++i) {
-            out[i] = std::clamp(out[i], -1.0f, 1.0f);
+            float* next = out;
+            buffer.pop(samples, [&next](std::span<const float> run) {
+                for (const float sample : run) {
+                    *next++ += sample;
+                }
+            });
         }
     }
 
 private:
-    struct Source {
-        std::deque<float> samples;
-        bool playing = false;
-    };
-
     const size_t prebuffer_samples_;
     const size_t max_samples_;
     mutable std::mutex mutex_;
-    std::unordered_map<SourceId, Source> sources_;
+    std::unordered_map<SourceId, driscord::media::PrimedRing<float>> sources_;
 };

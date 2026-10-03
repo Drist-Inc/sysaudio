@@ -13,10 +13,8 @@ struct AudioCaptureTarget {
 
 class SystemAudioCapture {
 public:
-    static constexpr int kSampleRate = 48'000;
-    static constexpr int kChannels = 2;
     using AudioCallback = std::function<
-        void(const float* samples, size_t frame_count, int channels)>;
+        void(const float* samples, size_t frame_count, size_t channels)>;
 
     static std::unique_ptr<SystemAudioCapture> create();
     static bool available();
