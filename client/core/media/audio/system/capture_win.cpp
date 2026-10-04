@@ -272,7 +272,6 @@ private:
         return true;
     }
 
-    // Undoes start(): the clients, then this thread's COM initialisation.
     void release_com()
     {
         cleanup_client();

@@ -51,7 +51,6 @@ using driscord::media::kSystemAudioChannels;
 
 constexpr size_t kFrameBytes = kSystemAudioChannels * sizeof(float);
 
-// Float32 in the call's format, one 10 ms fragment per read.
 struct CaptureSpec {
     pa_sample_spec sample { };
     pa_buffer_attr buffer { };
@@ -68,8 +67,6 @@ CaptureSpec make_capture_spec(uint32_t max_length)
     return spec;
 }
 
-// The mix is pulled every 10 ms; each application's stream buffers 20 ms
-// against delivery jitter and never holds more than 200 ms.
 constexpr size_t kPrebufferFrames = 2 * kFramesPer10ms;
 constexpr size_t kMaxBufferedFrames = 20 * kFramesPer10ms;
 
@@ -83,14 +80,6 @@ bool is_own_stream(const pa_proplist* properties)
 
 }
 
-// Shares what the other applications play — on every sink, or only on the
-// target sink when one is named — leaving out Driscord's own playback (the
-// voice call and the streams being watched) so viewers do not hear
-// themselves. Applications need not play on the default sink: EasyEffects,
-// for one, moves them all to its own. Every other application's sink input
-// is recorded on its own (pa_stream_set_monitor_stream) and the streams are
-// mixed. Streams that start, stop or move between sinks are followed through
-// the PulseAudio subscription.
 class SystemAudioCaptureLinux : public SystemAudioCapture {
 public:
     ~SystemAudioCaptureLinux() override { stop(); }
@@ -188,7 +177,6 @@ private:
         }
     }
 
-    // Under the mainloop lock, on the calling thread.
     bool wait_until_ready()
     {
         for (;;) {
@@ -239,7 +227,6 @@ private:
         return true;
     }
 
-    // Mainloop thread: every current sink input is (re)considered.
     void scan_inputs()
     {
         unref(pa_context_get_sink_input_info_list(context_, &on_sink_input, this));
@@ -383,10 +370,8 @@ private:
     std::thread mix_thread_;
     SystemAudioMixer mixer_ { kPrebufferFrames, kMaxBufferedFrames };
 
-    // Touched on the mainloop thread, or under its lock.
     pa_threaded_mainloop* loop_ = nullptr;
     pa_context* context_ = nullptr;
-    // The target sink; unset when every sink is shared.
     uint32_t sink_index_ = PA_INVALID_INDEX;
     std::unordered_map<uint32_t, std::unique_ptr<InputStream>> inputs_;
 };
@@ -406,12 +391,8 @@ std::unique_ptr<SystemAudioCapture> SystemAudioCapture::create()
     return std::make_unique<SystemAudioCaptureLinux>();
 }
 
-// How long a listing waits for the sound server, which may hang (a Bluetooth
-// profile switching, a stuck pipewire-pulse) while the share dialog waits.
 constexpr auto kPaEnumerateTimeout = std::chrono::seconds(3);
 
-// One round of the loop, waiting no later than `deadline`; false once it
-// has passed or the loop failed.
 static bool pa_iterate_until(pa_mainloop* ml, std::chrono::steady_clock::time_point deadline)
 {
     const auto left = std::chrono::duration_cast<std::chrono::microseconds>(
