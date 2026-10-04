@@ -24,14 +24,12 @@ public:
         void(const float* samples, size_t frame_count, size_t channels)>;
 
     static std::unique_ptr<SystemAudioCapture> create();
-    static bool available();
 
     static std::vector<AudioCaptureTarget> list_sinks();
 
     virtual ~SystemAudioCapture() = default;
     virtual bool start(const std::string& target_id, AudioCallback cb) = 0;
     virtual void stop() = 0;
-    virtual bool running() const = 0;
 };
 
 class SystemAudioFramer final {

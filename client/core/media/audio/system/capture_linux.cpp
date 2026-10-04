@@ -15,7 +15,6 @@
 
 #include <pulse/error.h>
 #include <pulse/pulseaudio.h>
-#include <pulse/simple.h>
 #include <unistd.h>
 
 #include "log.hpp"
@@ -33,14 +32,10 @@ struct PaContextDeleter {
 struct PaOperationDeleter {
     void operator()(pa_operation* op) const noexcept { pa_operation_unref(op); }
 };
-struct PaSimpleDeleter {
-    void operator()(pa_simple* pa) const noexcept { pa_simple_free(pa); }
-};
 
 using PaMainloopPtr = std::unique_ptr<pa_mainloop, PaMainloopDeleter>;
 using PaContextPtr = std::unique_ptr<pa_context, PaContextDeleter>;
 using PaOperationPtr = std::unique_ptr<pa_operation, PaOperationDeleter>;
-using PaSimplePtr = std::unique_ptr<pa_simple, PaSimpleDeleter>;
 
 namespace {
 
@@ -110,8 +105,6 @@ public:
         }
         teardown();
     }
-
-    bool running() const override { return running_; }
 
 private:
     struct InputStream {
@@ -375,16 +368,6 @@ private:
     uint32_t sink_index_ = PA_INVALID_INDEX;
     std::unordered_map<uint32_t, std::unique_ptr<InputStream>> inputs_;
 };
-
-bool SystemAudioCapture::available()
-{
-    const auto spec = make_capture_spec(static_cast<uint32_t>(-1));
-    int error = 0;
-    PaSimplePtr test { pa_simple_new(nullptr, "driscord_probe", PA_STREAM_RECORD,
-        "@DEFAULT_MONITOR@", "probe", &spec.sample, nullptr,
-        &spec.buffer, &error) };
-    return test != nullptr;
-}
 
 std::unique_ptr<SystemAudioCapture> SystemAudioCapture::create()
 {

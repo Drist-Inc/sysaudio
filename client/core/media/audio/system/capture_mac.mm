@@ -222,8 +222,6 @@ public:
         output_ = nil;
     }
 
-    bool running() const override { return running_; }
-
 private:
     AudioCallback callback_;
     std::atomic<bool> running_ { false };
@@ -232,14 +230,6 @@ private:
     DRAudioStreamOutput* output_ = nil;
 };
 
-bool SystemAudioCapture::available()
-{
-    if (@available(macOS 13.0, *)) {
-        return true;
-    }
-    return false;
-}
-
 std::vector<AudioCaptureTarget> SystemAudioCapture::list_sinks()
 {
     return {};
@@ -247,9 +237,6 @@ std::vector<AudioCaptureTarget> SystemAudioCapture::list_sinks()
 
 std::unique_ptr<SystemAudioCapture> SystemAudioCapture::create()
 {
-    if (!available()) {
-        return nullptr;
-    }
     return std::make_unique<SystemAudioCaptureMac>();
 }
 

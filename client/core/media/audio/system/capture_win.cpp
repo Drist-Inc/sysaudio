@@ -155,8 +155,6 @@ public:
         release_com();
     }
 
-    bool running() const override { return running_; }
-
 private:
     bool try_process_loopback()
     {
@@ -322,13 +320,7 @@ private:
                             static_cast<size_t>(num_frames) * kSystemAudioChannels, 0.0f);
                         callback_(silence_buf_.data(), static_cast<size_t>(num_frames),
                             kSystemAudioChannels);
-                        ++silent_count_;
                     } else {
-                        if (!first_audio_logged_) {
-                            first_audio_logged_ = true;
-                            LOG_INFO() << "system audio: first non-silent buffer after "
-                                       << silent_count_ << " silent buffers";
-                        }
                         callback_(reinterpret_cast<const float*>(data),
                             static_cast<size_t>(num_frames), kSystemAudioChannels);
                     }
@@ -353,14 +345,7 @@ private:
     IAudioCaptureClient* capture_client_ = nullptr;
     std::thread thread_;
     std::vector<float> silence_buf_;
-    uint32_t silent_count_ = 0;
-    bool first_audio_logged_ = false;
 };
-
-bool SystemAudioCapture::available()
-{
-    return true;
-}
 
 std::vector<AudioCaptureTarget> SystemAudioCapture::list_sinks()
 {
