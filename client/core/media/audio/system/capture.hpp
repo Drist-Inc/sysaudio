@@ -57,7 +57,7 @@ public:
         }
     }
 
-    void reset() noexcept { position_ = 0; }
+    void reset() noexcept;
 
 private:
     std::array<int16_t, kSamplesPerFrame> frame_ { };
