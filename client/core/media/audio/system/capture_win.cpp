@@ -9,9 +9,6 @@
 #include <audioclient.h>
 // clang-format on
 
-// Process loopback is what keeps Driscord's own playback (the call, watched
-// streams) out of a share; without it viewers hear themselves. The Windows
-// SDK has had this header since 10.0.20348.
 #if !__has_include(<audioclientactivationparams.h>)
 #error "audioclientactivationparams.h is missing: use a Windows SDK >= 10.0.20348"
 #endif
@@ -58,7 +55,6 @@ public:
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
     {
-        // ActivateAudioInterfaceAsync refuses a handler that is not agile.
         if (riid == __uuidof(IUnknown) || riid == __uuidof(IAgileObject)
             || riid == __uuidof(IActivateAudioInterfaceCompletionHandler)) {
             *ppv = static_cast<IActivateAudioInterfaceCompletionHandler*>(this);

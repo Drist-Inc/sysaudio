@@ -230,8 +230,6 @@ private:
         const bool wanted = !is_own_stream(info.proplist)
             && (target_name_.empty() || info.sink == sink_index_);
         const auto found = inputs_.find(info.index);
-        // PulseAudio ends a sink input's monitor stream when the input moves
-        // to another sink, so a moved input is recorded anew.
         if (found != inputs_.end() && (!wanted || found->second->sink != info.sink)) {
             close_stream(*found->second);
             inputs_.erase(found);
@@ -261,8 +259,6 @@ private:
             .owner = this, .sink_input = sink_input, .sink = sink, .stream = stream });
         pa_stream_set_monitor_stream(stream, sink_input);
         pa_stream_set_read_callback(stream, &on_read, input.get());
-        // No device: the server records the monitor of the sink this input
-        // plays on (PulseAudio refuses any other; pipewire-pulse ignores it).
         if (pa_stream_connect_record(stream, nullptr, &spec.buffer,
                 static_cast<pa_stream_flags_t>(
                     PA_STREAM_DONT_MOVE | PA_STREAM_ADJUST_LATENCY))
@@ -335,7 +331,6 @@ private:
             self->forget(index);
             return;
         }
-        // New, or changed — which includes moving to another sink.
         unref(pa_context_get_sink_input_info(context, index, &on_sink_input, self));
     }
 
@@ -348,7 +343,6 @@ private:
             if (pa_stream_peek(stream, &samples, &bytes) < 0 || bytes == 0) {
                 return;
             }
-            // A hole in the stream carries no data but is dropped all the same.
             if (samples) {
                 input->owner->mixer_.push(input->sink_input,
                     static_cast<const float*>(samples), bytes / kFrameBytes);

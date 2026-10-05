@@ -64,9 +64,6 @@
         return;
     }
 
-    // ScreenCaptureKit delivers one buffer per channel (non-interleaved);
-    // accept interleaved too and always hand on the call's channels
-    // interleaved, repeating the last source channel when there are fewer.
     const size_t channels = asbd->mChannelsPerFrame;
     const bool planar = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
     const size_t samplesPerBuffer = planar ? frames : frames * channels;
@@ -100,8 +97,6 @@
 
 class SystemAudioCaptureMac : public SystemAudioCapture {
 public:
-    // Serial: the output's buffers and the callback behind it take one
-    // sample buffer at a time.
     SystemAudioCaptureMac()
         : audio_queue_(dispatch_queue_create("driscord.system-audio",
               dispatch_queue_attr_make_with_qos_class(
