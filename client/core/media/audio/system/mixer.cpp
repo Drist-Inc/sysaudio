@@ -25,12 +25,6 @@ void SystemAudioMixer::remove(SourceId source)
     sources_.erase(source);
 }
 
-size_t SystemAudioMixer::source_count() const
-{
-    std::scoped_lock lock(mutex_);
-    return sources_.size();
-}
-
 void SystemAudioMixer::pull(float* out, size_t frames)
 {
     const size_t samples = frames * driscord::media::kSystemAudioChannels;

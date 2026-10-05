@@ -20,8 +20,6 @@ public:
 
     void remove(SourceId source);
 
-    [[nodiscard]] size_t source_count() const;
-
     void pull(float* out, size_t frames);
 
 private:
