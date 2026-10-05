@@ -19,6 +19,12 @@
 
 #include "log.hpp"
 
+namespace {
+constexpr size_t kFrameBytes = driscord::media::kSystemAudioChannels * sizeof(float);
+constexpr size_t kPrebufferFrames = 2 * driscord::media::kFramesPer10ms;
+constexpr size_t kMaxBufferedFrames = 20 * driscord::media::kFramesPer10ms;
+constexpr auto kPaEnumerateTimeout = std::chrono::seconds(3);
+
 struct PaMainloopDeleter {
     void operator()(pa_mainloop* ml) const noexcept { pa_mainloop_free(ml); }
 };
@@ -36,15 +42,10 @@ struct PaOperationDeleter {
 using PaMainloopPtr = std::unique_ptr<pa_mainloop, PaMainloopDeleter>;
 using PaContextPtr = std::unique_ptr<pa_context, PaContextDeleter>;
 using PaOperationPtr = std::unique_ptr<pa_operation, PaOperationDeleter>;
-
-namespace {
-
 using driscord::media::kFrameDuration;
 using driscord::media::kFramesPer10ms;
 using driscord::media::kSampleRateHz;
 using driscord::media::kSystemAudioChannels;
-
-constexpr size_t kFrameBytes = kSystemAudioChannels * sizeof(float);
 
 struct CaptureSpec {
     pa_sample_spec sample { };
@@ -62,17 +63,12 @@ CaptureSpec make_capture_spec(uint32_t max_length)
     return spec;
 }
 
-constexpr size_t kPrebufferFrames = 2 * kFramesPer10ms;
-constexpr size_t kMaxBufferedFrames = 20 * kFramesPer10ms;
-
 bool is_own_stream(const pa_proplist* properties)
 {
     const char* pid = properties
         ? pa_proplist_gets(properties, PA_PROP_APPLICATION_PROCESS_ID)
         : nullptr;
     return pid && std::to_string(getpid()) == pid;
-}
-
 }
 
 class SystemAudioCaptureLinux : public SystemAudioCapture {
@@ -363,14 +359,7 @@ private:
     std::unordered_map<uint32_t, std::unique_ptr<InputStream>> inputs_;
 };
 
-std::unique_ptr<SystemAudioCapture> SystemAudioCapture::create()
-{
-    return std::make_unique<SystemAudioCaptureLinux>();
-}
-
-constexpr auto kPaEnumerateTimeout = std::chrono::seconds(3);
-
-static bool pa_iterate_until(pa_mainloop* ml, std::chrono::steady_clock::time_point deadline)
+bool pa_iterate_until(pa_mainloop* ml, std::chrono::steady_clock::time_point deadline)
 {
     const auto left = std::chrono::duration_cast<std::chrono::microseconds>(
         deadline - std::chrono::steady_clock::now());
@@ -382,7 +371,7 @@ static bool pa_iterate_until(pa_mainloop* ml, std::chrono::steady_clock::time_po
 }
 
 template <typename F>
-static bool pa_enumerate(const char* ctx_name, F&& issue_op)
+bool pa_enumerate(const char* ctx_name, F&& issue_op)
 {
     const auto deadline = std::chrono::steady_clock::now() + kPaEnumerateTimeout;
     PaMainloopPtr ml { pa_mainloop_new() };
@@ -434,6 +423,12 @@ static bool pa_enumerate(const char* ctx_name, F&& issue_op)
     }
 
     return true;
+}
+}
+
+std::unique_ptr<SystemAudioCapture> SystemAudioCapture::create()
+{
+    return std::make_unique<SystemAudioCaptureLinux>();
 }
 
 std::vector<AudioCaptureTarget> SystemAudioCapture::list_sinks()
