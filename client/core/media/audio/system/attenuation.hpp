@@ -2,6 +2,10 @@
 
 #include <memory>
 
+namespace webrtc {
+    class Thread;
+}
+
 namespace driscord::media {
 
 #ifdef _WIN32
@@ -14,7 +18,7 @@ namespace driscord::media {
 
     class OtherAppsAttenuation final {
     public:
-        OtherAppsAttenuation();
+        explicit OtherAppsAttenuation(webrtc::Thread& thread);
         ~OtherAppsAttenuation();
 
         OtherAppsAttenuation(const OtherAppsAttenuation&) = delete;

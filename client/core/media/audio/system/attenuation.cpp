@@ -6,7 +6,7 @@ namespace driscord::media {
 
     void opt_out_of_system_ducking() {}
 
-    OtherAppsAttenuation::OtherAppsAttenuation() = default;
+    OtherAppsAttenuation::OtherAppsAttenuation(webrtc::Thread&) {}
     OtherAppsAttenuation::~OtherAppsAttenuation() = default;
 
     void OtherAppsAttenuation::set_level(float) {}

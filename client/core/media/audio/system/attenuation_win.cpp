@@ -1,7 +1,10 @@
 #include "media/audio/system/attenuation.hpp"
 #include "media/media_config.hpp"
-#include "utils/delayed_worker.hpp"
 #include "utils/log.hpp"
+
+#include "api/task_queue/pending_task_safety_flag.h"
+#include "api/units/time_delta.h"
+#include "rtc_base/thread.h"
 
 // clang-format off
 #include <windows.h>
@@ -106,7 +109,11 @@ namespace driscord::media {
             bool ours = true;
         };
 
-        utils::DelayedWorker worker;
+        explicit Impl(webrtc::Thread& thread)
+            : thread(thread) {}
+
+        webrtc::Thread& thread;
+        webrtc::ScopedTaskSafety safety;
         float level = 0.0f;
         bool engaged = false;
         uint64_t rescan_serial = 0;
@@ -130,11 +137,15 @@ namespace driscord::media {
             }
             scan(target);
             const auto serial = ++rescan_serial;
-            worker.schedule_after(kAttenuationRescan, [this, serial] {
-                if (serial == rescan_serial) {
-                    apply();
-                }
-            });
+            thread.PostDelayedTask(
+                webrtc::SafeTask(safety.flag(),
+                                 [this, serial] {
+                                     if (serial == rescan_serial) {
+                                         apply();
+                                     }
+                                 }),
+                webrtc::TimeDelta::Millis(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(kAttenuationRescan).count()));
         }
 
         void scan(float target) {
@@ -181,31 +192,26 @@ namespace driscord::media {
         }
     };
 
-    OtherAppsAttenuation::OtherAppsAttenuation()
-        : impl_(std::make_unique<Impl>()) {
-        impl_->worker.schedule([] { (void) CoInitializeEx(nullptr, COINIT_MULTITHREADED); });
-    }
+    OtherAppsAttenuation::OtherAppsAttenuation(webrtc::Thread& thread)
+        : impl_(std::make_unique<Impl>(thread)) {}
 
     OtherAppsAttenuation::~OtherAppsAttenuation() {
-        (void) impl_->worker.run_and_wait([impl = impl_.get()] {
-            impl->restore();
-            CoUninitialize();
-        });
-        impl_->worker.stop();
+        RTC_DCHECK(impl_->thread.IsCurrent());
+        impl_->restore();
     }
 
     void OtherAppsAttenuation::set_level(float level) {
-        impl_->worker.schedule([impl = impl_.get(), level] {
+        impl_->thread.PostTask(webrtc::SafeTask(impl_->safety.flag(), [impl = impl_.get(), level] {
             impl->level = level;
             impl->apply();
-        });
+        }));
     }
 
     void OtherAppsAttenuation::set_engaged(bool engaged) {
-        impl_->worker.schedule([impl = impl_.get(), engaged] {
+        impl_->thread.PostTask(webrtc::SafeTask(impl_->safety.flag(), [impl = impl_.get(), engaged] {
             impl->engaged = engaged;
             impl->apply();
-        });
+        }));
     }
 
 } // namespace driscord::media
