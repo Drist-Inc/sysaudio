@@ -1,4 +1,5 @@
 #include "media/audio/system/capture.hpp"
+#include "media/media_config.hpp"
 
 #ifdef __linux__
 
@@ -21,9 +22,9 @@
 
 namespace {
     constexpr size_t kFrameBytes = driscord::media::kSystemAudioChannels * sizeof(float);
-    constexpr size_t kPrebufferFrames = 2 * driscord::media::kFramesPer10ms;
-    constexpr size_t kMaxBufferedFrames = 20 * driscord::media::kFramesPer10ms;
-    constexpr auto kPaEnumerateTimeout = std::chrono::seconds(3);
+    constexpr size_t kPrebufferFrames = driscord::media::kSystemPrebufferFrames;
+    constexpr size_t kMaxBufferedFrames = driscord::media::kSystemMaxBufferedFrames;
+    using driscord::media::kPaEnumerateTimeout;
 
     struct PaMainloopDeleter {
         void operator()(pa_mainloop* ml) const noexcept { pa_mainloop_free(ml); }

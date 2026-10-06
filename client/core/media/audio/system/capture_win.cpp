@@ -1,4 +1,5 @@
 #include "media/audio/system/capture.hpp"
+#include "media/media_config.hpp"
 
 #ifdef _WIN32
 
@@ -62,7 +63,10 @@ public:
         return S_OK;
     }
 
-    bool wait(DWORD ms = 5000) { return WaitForSingleObject(event_, ms) == WAIT_OBJECT_0; }
+    bool wait(DWORD ms = std::chrono::duration_cast<std::chrono::milliseconds>(driscord::media::kSystemCaptureTimeout)
+                             .count()) {
+        return WaitForSingleObject(event_, ms) == WAIT_OBJECT_0;
+    }
     HRESULT result() const { return activate_hr_; }
     IUnknown* interface_ptr() const { return activated_; }
 
@@ -230,7 +234,7 @@ private:
         desired.nBlockAlign = desired.nChannels * desired.wBitsPerSample / 8;
         desired.nAvgBytesPerSec = desired.nSamplesPerSec * desired.nBlockAlign;
 
-        REFERENCE_TIME duration = 200000;
+        REFERENCE_TIME duration = driscord::media::kSystemCaptureBuffer100ns;
         HRESULT hr = audio_client_->Initialize(AUDCLNT_SHAREMODE_SHARED,
                                                extra_flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
                                                    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
