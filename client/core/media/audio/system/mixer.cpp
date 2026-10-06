@@ -2,31 +2,23 @@
 
 SystemAudioMixer::SystemAudioMixer(size_t prebuffer_frames, size_t max_frames)
     : prebuffer_samples_(prebuffer_frames * driscord::media::kSystemAudioChannels)
-    , max_samples_(std::max(max_frames, prebuffer_frames)
-          * driscord::media::kSystemAudioChannels)
-{
-}
+    , max_samples_(std::max(max_frames, prebuffer_frames) * driscord::media::kSystemAudioChannels) {}
 
-void SystemAudioMixer::push(SourceId source, const float* samples, size_t frames)
-{
+void SystemAudioMixer::push(SourceId source, const float* samples, size_t frames) {
     if (!samples || frames == 0) {
         return;
     }
     std::scoped_lock lock(mutex_);
-    const auto [found, _] = sources_.try_emplace(
-        source, max_samples_, max_samples_, prebuffer_samples_);
-    found->second.push(std::span<const float>(
-        samples, frames * driscord::media::kSystemAudioChannels));
+    const auto [found, _] = sources_.try_emplace(source, max_samples_, max_samples_, prebuffer_samples_);
+    found->second.push(std::span<const float>(samples, frames * driscord::media::kSystemAudioChannels));
 }
 
-void SystemAudioMixer::remove(SourceId source)
-{
+void SystemAudioMixer::remove(SourceId source) {
     std::scoped_lock lock(mutex_);
     sources_.erase(source);
 }
 
-void SystemAudioMixer::pull(float* out, size_t frames)
-{
+void SystemAudioMixer::pull(float* out, size_t frames) {
     const size_t samples = frames * driscord::media::kSystemAudioChannels;
     std::fill(out, out + samples, 0.0f);
     std::scoped_lock lock(mutex_);

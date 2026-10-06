@@ -1,6 +1,3 @@
 #include "media/audio/system/capture.hpp"
 
-void SystemAudioFramer::reset() noexcept
-{
-    position_ = 0;
-}
+void SystemAudioFramer::reset() noexcept { position_ = 0; }

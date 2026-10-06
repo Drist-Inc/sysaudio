@@ -24,15 +24,11 @@
 using driscord::media::kSampleRateHz;
 using driscord::media::kSystemAudioChannels;
 
-class LoopbackActivationHandler final
-    : public IActivateAudioInterfaceCompletionHandler {
+class LoopbackActivationHandler final : public IActivateAudioInterfaceCompletionHandler {
 public:
     LoopbackActivationHandler()
-        : event_(CreateEventW(nullptr, FALSE, FALSE, nullptr))
-    {
-    }
-    ~LoopbackActivationHandler()
-    {
+        : event_(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {}
+    ~LoopbackActivationHandler() {
         if (activated_) {
             activated_->Release();
         }
@@ -41,22 +37,17 @@ public:
         }
     }
 
-    ULONG STDMETHODCALLTYPE AddRef() override
-    {
-        return InterlockedIncrement(&ref_count_);
-    }
-    ULONG STDMETHODCALLTYPE Release() override
-    {
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_count_); }
+    ULONG STDMETHODCALLTYPE Release() override {
         ULONG c = InterlockedDecrement(&ref_count_);
         if (c == 0) {
             delete this;
         }
         return c;
     }
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
-    {
-        if (riid == __uuidof(IUnknown) || riid == __uuidof(IAgileObject)
-            || riid == __uuidof(IActivateAudioInterfaceCompletionHandler)) {
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IAgileObject) ||
+            riid == __uuidof(IActivateAudioInterfaceCompletionHandler)) {
             *ppv = static_cast<IActivateAudioInterfaceCompletionHandler*>(this);
             AddRef();
             return S_OK;
@@ -65,18 +56,13 @@ public:
         return E_NOINTERFACE;
     }
 
-    HRESULT STDMETHODCALLTYPE
-    ActivateCompleted(IActivateAudioInterfaceAsyncOperation* op) override
-    {
+    HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation* op) override {
         op->GetActivateResult(&activate_hr_, &activated_);
         SetEvent(event_);
         return S_OK;
     }
 
-    bool wait(DWORD ms = 5000)
-    {
-        return WaitForSingleObject(event_, ms) == WAIT_OBJECT_0;
-    }
+    bool wait(DWORD ms = 5000) { return WaitForSingleObject(event_, ms) == WAIT_OBJECT_0; }
     HRESULT result() const { return activate_hr_; }
     IUnknown* interface_ptr() const { return activated_; }
 
@@ -91,21 +77,19 @@ class SystemAudioCaptureWin : public SystemAudioCapture {
 public:
     ~SystemAudioCaptureWin() override { stop(); }
 
-    bool start(const std::string& target_id, AudioCallback cb) override
-    {
+    bool start(const std::string& target_id, AudioCallback cb) override {
         if (running_) {
             return true;
         }
 
-        (void)target_id;
+        (void) target_id;
         callback_ = std::move(cb);
 
         HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         co_initialized_ = SUCCEEDED(hr);
 
         if (try_process_loopback()) {
-            LOG_INFO()
-                << "system audio: using process loopback exclusion (self excluded)";
+            LOG_INFO() << "system audio: using process loopback exclusion (self excluded)";
         } else {
             if (!init_standard_loopback()) {
                 release_com();
@@ -116,11 +100,9 @@ public:
                              "whole output device, so viewers hear Driscord too";
         }
 
-        hr = audio_client_->GetService(__uuidof(IAudioCaptureClient),
-            reinterpret_cast<void**>(&capture_client_));
+        hr = audio_client_->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&capture_client_));
         if (FAILED(hr)) {
-            LOG_ERROR() << "GetService(IAudioCaptureClient) failed: " << std::hex
-                        << hr;
+            LOG_ERROR() << "GetService(IAudioCaptureClient) failed: " << std::hex << hr;
             release_com();
             return false;
         }
@@ -137,8 +119,7 @@ public:
         return true;
     }
 
-    void stop() override
-    {
+    void stop() override {
         if (!running_) {
             return;
         }
@@ -152,14 +133,13 @@ public:
     }
 
 private:
-    bool try_process_loopback()
-    {
-        AUDIOCLIENT_ACTIVATION_PARAMS params { };
+    bool try_process_loopback() {
+        AUDIOCLIENT_ACTIVATION_PARAMS params{};
         params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
         params.ProcessLoopbackParams.TargetProcessId = GetCurrentProcessId();
         params.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE;
 
-        PROPVARIANT pv { };
+        PROPVARIANT pv{};
         pv.vt = VT_BLOB;
         pv.blob.cbSize = sizeof(params);
         pv.blob.pBlobData = reinterpret_cast<BYTE*>(&params);
@@ -168,11 +148,13 @@ private:
         IActivateAudioInterfaceAsyncOperation* op = nullptr;
 
         HRESULT hr = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-            __uuidof(IAudioClient), &pv, handler, &op);
+                                                 __uuidof(IAudioClient),
+                                                 &pv,
+                                                 handler,
+                                                 &op);
 
         if (FAILED(hr)) {
-            LOG_INFO() << "ActivateAudioInterfaceAsync unavailable: " << std::hex
-                       << hr;
+            LOG_INFO() << "ActivateAudioInterfaceAsync unavailable: " << std::hex << hr;
             handler->Release();
             return false;
         }
@@ -187,8 +169,7 @@ private:
         }
 
         if (FAILED(handler->result())) {
-            LOG_INFO() << "process loopback activation failed: " << std::hex
-                       << handler->result();
+            LOG_INFO() << "process loopback activation failed: " << std::hex << handler->result();
             handler->Release();
             if (op) {
                 op->Release();
@@ -197,8 +178,7 @@ private:
         }
 
         IUnknown* iface = handler->interface_ptr();
-        hr = iface->QueryInterface(__uuidof(IAudioClient),
-            reinterpret_cast<void**>(&audio_client_));
+        hr = iface->QueryInterface(__uuidof(IAudioClient), reinterpret_cast<void**>(&audio_client_));
         handler->Release();
         if (op) {
             op->Release();
@@ -211,15 +191,15 @@ private:
         return init_client(AUDCLNT_STREAMFLAGS_LOOPBACK);
     }
 
-    bool init_standard_loopback()
-    {
+    bool init_standard_loopback() {
         IMMDeviceEnumerator* enumerator = nullptr;
-        HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
-            CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
-            reinterpret_cast<void**>(&enumerator));
+        HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator),
+                                      nullptr,
+                                      CLSCTX_ALL,
+                                      __uuidof(IMMDeviceEnumerator),
+                                      reinterpret_cast<void**>(&enumerator));
         if (FAILED(hr)) {
-            LOG_ERROR() << "CoCreateInstance(MMDeviceEnumerator) failed: " << std::hex
-                        << hr;
+            LOG_ERROR() << "CoCreateInstance(MMDeviceEnumerator) failed: " << std::hex << hr;
             return false;
         }
 
@@ -231,8 +211,7 @@ private:
             return false;
         }
 
-        hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-            reinterpret_cast<void**>(&audio_client_));
+        hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&audio_client_));
         device->Release();
         if (FAILED(hr)) {
             LOG_ERROR() << "Activate(IAudioClient) failed: " << std::hex << hr;
@@ -242,9 +221,8 @@ private:
         return init_client(AUDCLNT_STREAMFLAGS_LOOPBACK);
     }
 
-    bool init_client(DWORD extra_flags)
-    {
-        WAVEFORMATEX desired { };
+    bool init_client(DWORD extra_flags) {
+        WAVEFORMATEX desired{};
         desired.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
         desired.nChannels = static_cast<WORD>(kSystemAudioChannels);
         desired.nSamplesPerSec = static_cast<DWORD>(kSampleRateHz);
@@ -253,10 +231,13 @@ private:
         desired.nAvgBytesPerSec = desired.nSamplesPerSec * desired.nBlockAlign;
 
         REFERENCE_TIME duration = 200000;
-        HRESULT hr = audio_client_->Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            extra_flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            duration, 0, &desired, nullptr);
+        HRESULT hr = audio_client_->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                                               extra_flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                                                   AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                                               duration,
+                                               0,
+                                               &desired,
+                                               nullptr);
         if (FAILED(hr)) {
             LOG_ERROR() << "IAudioClient::Initialize failed: " << std::hex << hr;
             audio_client_->Release();
@@ -266,8 +247,7 @@ private:
         return true;
     }
 
-    void release_com()
-    {
+    void release_com() {
         cleanup_client();
         if (co_initialized_) {
             CoUninitialize();
@@ -275,8 +255,7 @@ private:
         }
     }
 
-    void cleanup_client()
-    {
+    void cleanup_client() {
         if (audio_client_) {
             audio_client_->Stop();
         }
@@ -290,8 +269,7 @@ private:
         }
     }
 
-    void capture_loop()
-    {
+    void capture_loop() {
         while (running_) {
             UINT32 packet_length = 0;
             HRESULT hr = capture_client_->GetNextPacketSize(&packet_length);
@@ -304,21 +282,19 @@ private:
                 UINT32 num_frames = 0;
                 DWORD flags = 0;
 
-                hr = capture_client_->GetBuffer(&data, &num_frames, &flags, nullptr,
-                    nullptr);
+                hr = capture_client_->GetBuffer(&data, &num_frames, &flags, nullptr, nullptr);
                 if (FAILED(hr)) {
                     break;
                 }
 
                 if (callback_ && num_frames > 0) {
                     if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-                        silence_buf_.assign(
-                            static_cast<size_t>(num_frames) * kSystemAudioChannels, 0.0f);
-                        callback_(silence_buf_.data(), static_cast<size_t>(num_frames),
-                            kSystemAudioChannels);
+                        silence_buf_.assign(static_cast<size_t>(num_frames) * kSystemAudioChannels, 0.0f);
+                        callback_(silence_buf_.data(), static_cast<size_t>(num_frames), kSystemAudioChannels);
                     } else {
                         callback_(reinterpret_cast<const float*>(data),
-                            static_cast<size_t>(num_frames), kSystemAudioChannels);
+                                  static_cast<size_t>(num_frames),
+                                  kSystemAudioChannels);
                     }
                 }
 
@@ -335,7 +311,7 @@ private:
     }
 
     AudioCallback callback_;
-    std::atomic<bool> running_ { false };
+    std::atomic<bool> running_{false};
     bool co_initialized_ = false;
     IAudioClient* audio_client_ = nullptr;
     IAudioCaptureClient* capture_client_ = nullptr;
@@ -343,14 +319,8 @@ private:
     std::vector<float> silence_buf_;
 };
 
-std::vector<AudioCaptureTarget> SystemAudioCapture::list_sinks()
-{
-    return { };
-}
+std::vector<AudioCaptureTarget> SystemAudioCapture::list_sinks() { return {}; }
 
-std::unique_ptr<SystemAudioCapture> SystemAudioCapture::create()
-{
-    return std::make_unique<SystemAudioCaptureWin>();
-}
+std::unique_ptr<SystemAudioCapture> SystemAudioCapture::create() { return std::make_unique<SystemAudioCaptureWin>(); }
 
 #endif
