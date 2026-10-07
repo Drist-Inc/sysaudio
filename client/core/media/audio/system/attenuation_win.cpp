@@ -149,6 +149,7 @@ namespace driscord::media {
         }
 
         void scan(float target) {
+            const auto before = lowered.size();
             for (const auto& manager : session_managers(eRender)) {
                 ComPtr<IAudioSessionEnumerator> sessions;
                 int count = 0;
@@ -175,6 +176,9 @@ namespace driscord::media {
                         lowered.emplace(std::move(id), Lowered{std::move(volume), original, set, true});
                     }
                 }
+            }
+            if (lowered.size() > before) {
+                LOG_INFO() << "Attenuation: lowered " << lowered.size() - before << " audio sessions by " << target;
             }
         }
 
@@ -210,6 +214,7 @@ namespace driscord::media {
     void OtherAppsAttenuation::set_engaged(bool engaged) {
         impl_->thread.PostTask(webrtc::SafeTask(impl_->safety.flag(), [impl = impl_.get(), engaged] {
             impl->engaged = engaged;
+            LOG_INFO() << "Attenuation: engaged " << engaged << ", level " << impl->level;
             impl->apply();
         }));
     }
