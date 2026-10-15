@@ -9,6 +9,7 @@
 #include "media/audio/format.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <vector>
@@ -21,7 +22,7 @@
 
 @implementation DRAudioStreamOutput {
     std::vector<uint8_t> _listStorage;
-    std::vector<float> _interleaved;
+    SystemAudioFramer _framer;
 }
 
 - (void)stream:(SCStream*)stream
@@ -58,8 +59,7 @@
     auto* list = reinterpret_cast<AudioBufferList*>(_listStorage.data());
     CMBlockBufferRef retained = nullptr;
     if (CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sampleBuffer,
-            nullptr, list, listSize, nullptr, nullptr,
-            kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &retained)
+            nullptr, list, listSize, nullptr, nullptr, 0, &retained)
         != noErr) {
         return;
     }
@@ -71,22 +71,18 @@
     bool complete = list->mNumberBuffers >= buffersNeeded;
     for (size_t b = 0; complete && b < buffersNeeded; ++b) {
         complete = list->mBuffers[b].mData != nullptr
+            && reinterpret_cast<uintptr_t>(list->mBuffers[b].mData) % alignof(float) == 0
             && list->mBuffers[b].mDataByteSize >= samplesPerBuffer * sizeof(float);
     }
     if (complete) {
-        constexpr size_t kOut = driscord::media::kSystemAudioChannels;
-        _interleaved.resize(frames * kOut);
-        for (size_t frame = 0; frame < frames; ++frame) {
-            for (size_t out = 0; out < kOut; ++out) {
-                const size_t channel = std::min(out, channels - 1);
-                const float* source = planar
-                    ? static_cast<const float*>(list->mBuffers[channel].mData) + frame
-                    : static_cast<const float*>(list->mBuffers[0].mData)
-                        + frame * channels + channel;
-                _interleaved[frame * kOut + out] = *source;
-            }
+        SystemAudioFramer::Channels sources {};
+        for (size_t out = 0; out < sources.size(); ++out) {
+            const size_t channel = std::min(out, channels - 1);
+            sources[out] = planar
+                ? static_cast<const float*>(list->mBuffers[channel].mData)
+                : static_cast<const float*>(list->mBuffers[0].mData) + channel;
         }
-        _callback(_interleaved.data(), frames, kOut);
+        _framer.push(sources, planar ? 1 : channels, frames, _callback);
     }
     if (retained) {
         CFRelease(retained);

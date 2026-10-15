@@ -293,12 +293,12 @@ private:
 
                 if (callback_ && num_frames > 0) {
                     if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-                        silence_buf_.assign(static_cast<size_t>(num_frames) * kSystemAudioChannels, 0.0f);
-                        callback_(silence_buf_.data(), static_cast<size_t>(num_frames), kSystemAudioChannels);
+                        framer_.push_silence(static_cast<size_t>(num_frames), callback_);
                     } else {
-                        callback_(reinterpret_cast<const float*>(data),
-                                  static_cast<size_t>(num_frames),
-                                  kSystemAudioChannels);
+                        framer_.push(reinterpret_cast<const float*>(data),
+                                     static_cast<size_t>(num_frames),
+                                     kSystemAudioChannels,
+                                     callback_);
                     }
                 }
 
@@ -320,7 +320,7 @@ private:
     IAudioClient* audio_client_ = nullptr;
     IAudioCaptureClient* capture_client_ = nullptr;
     std::thread thread_;
-    std::vector<float> silence_buf_;
+    SystemAudioFramer framer_;
 };
 
 std::vector<AudioCaptureTarget> SystemAudioCapture::list_sinks() { return {}; }

@@ -20,7 +20,7 @@ struct AudioCaptureTarget {
 
 class SystemAudioCapture {
 public:
-    using AudioCallback = std::function<void(const float* samples, size_t frame_count, size_t channels)>;
+    using AudioCallback = std::function<void(std::span<const int16_t> frame)>;
 
     static std::unique_ptr<SystemAudioCapture> create();
 
@@ -33,29 +33,55 @@ public:
 
 class SystemAudioFramer final {
 public:
-    static constexpr size_t kSamplesPerFrame = driscord::media::kFramesPer10ms * driscord::media::kSystemAudioChannels;
+    static constexpr size_t kChannels = driscord::media::kSystemAudioChannels;
+    static constexpr size_t kSamplesPerFrame = driscord::media::kFramesPer10ms * kChannels;
+    using Channels = std::array<const float*, kChannels>;
 
     template<typename Sink>
     void push(const float* samples, size_t frames, size_t channels, Sink&& sink) {
-        if (!samples || channels != driscord::media::kSystemAudioChannels) {
+        if (!samples || channels != kChannels) {
             return;
         }
-        std::span<const float> in(samples, frames * channels);
-        while (!in.empty()) {
-            const size_t take = std::min(in.size(), kSamplesPerFrame - position_);
-            driscord::media::float_to_s16(in.first(take), std::span<int16_t>(frame_).subspan(position_, take));
+        fill(
+            frames,
+            [samples](std::span<int16_t> out, size_t done) {
+                driscord::media::float_to_s16(std::span<const float>(samples + done * kChannels, out.size()), out);
+            },
+            sink);
+    }
+
+    template<typename Sink>
+    void push(const Channels& channels, size_t stride, size_t frames, Sink&& sink) {
+        fill(
+            frames,
+            [&channels, stride](std::span<int16_t> out, size_t done) {
+                driscord::media::float_to_s16(channels, stride, done, out);
+            },
+            sink);
+    }
+
+    template<typename Sink>
+    void push_silence(size_t frames, Sink&& sink) {
+        fill(frames, [](std::span<int16_t> out, size_t) { std::ranges::fill(out, int16_t{0}); }, sink);
+    }
+
+    void reset() noexcept;
+
+private:
+    template<typename Write, typename Sink>
+    void fill(size_t frames, const Write& write, Sink& sink) {
+        for (size_t done = 0; done < frames;) {
+            const size_t take = std::min(frames - done, driscord::media::kFramesPer10ms - position_);
+            write(std::span<int16_t>(frame_).subspan(position_ * kChannels, take * kChannels), done);
+            done += take;
             position_ += take;
-            in = in.subspan(take);
-            if (position_ == kSamplesPerFrame) {
+            if (position_ == driscord::media::kFramesPer10ms) {
                 sink(std::span<const int16_t>(frame_));
                 position_ = 0;
             }
         }
     }
 
-    void reset() noexcept;
-
-private:
     std::array<int16_t, kSamplesPerFrame> frame_{};
     size_t position_ = 0;
 };

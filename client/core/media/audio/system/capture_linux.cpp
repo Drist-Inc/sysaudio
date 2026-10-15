@@ -258,14 +258,14 @@ namespace {
         }
 
         void mix_loop() {
-            std::array<float, kFramesPer10ms * kSystemAudioChannels> mixed{};
+            std::array<int16_t, SystemAudioFramer::kSamplesPerFrame> frame{};
             auto next = std::chrono::steady_clock::now();
             while (running_) {
                 next += kFrameDuration;
                 std::this_thread::sleep_until(next);
-                mixer_.pull(mixed.data(), kFramesPer10ms);
+                mixer_.pull(frame);
                 if (callback_) {
-                    callback_(mixed.data(), kFramesPer10ms, kSystemAudioChannels);
+                    callback_(frame);
                 }
             }
         }

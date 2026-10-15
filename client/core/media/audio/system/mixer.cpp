@@ -1,4 +1,5 @@
 #include "media/audio/system/mixer.hpp"
+#include "media/audio/pcm.hpp"
 
 SystemAudioMixer::SystemAudioMixer(size_t prebuffer_frames, size_t max_frames)
     : prebuffer_samples_(prebuffer_frames * driscord::media::kSystemAudioChannels)
@@ -18,16 +19,29 @@ void SystemAudioMixer::remove(SourceId source) {
     sources_.erase(source);
 }
 
-void SystemAudioMixer::pull(float* out, size_t frames) {
-    const size_t samples = frames * driscord::media::kSystemAudioChannels;
-    std::fill(out, out + samples, 0.0f);
+void SystemAudioMixer::pull(std::span<int16_t> out) {
     std::scoped_lock lock(mutex_);
+    if (sources_.empty()) {
+        std::ranges::fill(out, int16_t{0});
+        return;
+    }
+    if (sources_.size() == 1) {
+        size_t written = 0;
+        sources_.begin()->second.pop(out.size(), [&out, &written](std::span<const float> run) {
+            driscord::media::float_to_s16(run, out.subspan(written, run.size()));
+            written += run.size();
+        });
+        std::ranges::fill(out.subspan(written), int16_t{0});
+        return;
+    }
+    mixed_.assign(out.size(), 0.0f);
     for (auto& [_, buffer] : sources_) {
-        float* next = out;
-        buffer.pop(samples, [&next](std::span<const float> run) {
+        float* next = mixed_.data();
+        buffer.pop(out.size(), [&next](std::span<const float> run) {
             for (const float sample : run) {
                 *next++ += sample;
             }
         });
     }
+    driscord::media::float_to_s16(mixed_, out);
 }
