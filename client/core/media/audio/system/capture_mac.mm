@@ -2,67 +2,309 @@
 
 #ifdef __APPLE__
 
+#include "common_audio/resampler/include/push_resampler.h"
+
+#import <AppKit/AppKit.h>
+#import <CoreAudio/AudioHardware.h>
+#import <CoreAudio/AudioHardwareTapping.h>
+#import <CoreAudio/CATapDescription.h>
 #import <CoreMedia/CoreMedia.h>
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
-#include "media/audio/format.hpp"
+#include "media/media_config.hpp"
+#include "utils/log.hpp"
+
+#include <libproc.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
+#include <chrono>
 #include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
-#include "log.hpp"
+namespace {
+    using driscord::media::kFramesPer10ms;
+    using driscord::media::kSampleRateHz;
+
+    std::string utf8(NSString* text) {
+        const char* bytes = text.UTF8String;
+        return bytes ? bytes : "";
+    }
+
+    std::string describe(NSError* error) {
+        if (!error)
+            return "unknown error";
+        return utf8(error.localizedDescription) + " (" + std::to_string(error.code) + ")";
+    }
+
+    bool wait(dispatch_semaphore_t done) {
+        const auto timeout = std::chrono::nanoseconds(driscord::media::kSystemCaptureTimeout).count();
+        return dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, timeout)) == 0;
+    }
+
+    bool same_or_sub_bundle(std::string_view bundle, std::string_view main) {
+        return !main.empty() && bundle.starts_with(main) &&
+               (bundle.size() == main.size() || bundle[main.size()] == '.');
+    }
+
+    pid_t parent_of(pid_t pid) {
+        proc_bsdinfo info{};
+        if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info))
+            return 0;
+        return static_cast<pid_t>(info.pbi_ppid);
+    }
+
+    enum class Match
+    {
+        BundleOrFamily,
+        BundleAndFamily,
+    };
+
+    struct AppSource {
+        std::string bundle;
+        std::vector<pid_t> owners;
+        Match match = Match::BundleOrFamily;
+    };
+
+    bool belongs(const AppSource& source, pid_t pid, std::string_view bundle) {
+        if (pid == getpid())
+            return false;
+        const bool related = same_or_sub_bundle(bundle, source.bundle);
+        const pid_t parent = parent_of(pid);
+        const bool family =
+            std::ranges::any_of(source.owners, [pid, parent](pid_t owner) { return pid == owner || parent == owner; });
+        switch (source.match) {
+            case Match::BundleOrFamily:
+                return related || family;
+            case Match::BundleAndFamily:
+                return related && family;
+        }
+        LOG_ERROR() << "system audio: unknown process match " << static_cast<int>(source.match);
+        return false;
+    }
+
+    constexpr std::array<std::string_view, 4> kChromiumBundles{"com.google.Chrome",
+                                                               "org.chromium.Chromium",
+                                                               "com.microsoft.edgemac",
+                                                               "com.operasoftware.Opera"};
+
+    std::vector<pid_t> running(const std::string& bundle) {
+        std::vector<pid_t> pids;
+        NSString* identifier = [NSString stringWithUTF8String:bundle.c_str()];
+        if (!identifier)
+            return pids;
+        for (NSRunningApplication* app in [NSRunningApplication runningApplicationsWithBundleIdentifier:identifier])
+            pids.push_back(app.processIdentifier);
+        return pids;
+    }
+
+    std::optional<AppSource> app_source(std::string bundle, std::vector<pid_t> owners) {
+        const auto chromium = std::ranges::find_if(kChromiumBundles, [&bundle](std::string_view prefix) {
+            return bundle.starts_with(prefix);
+        });
+        if (chromium == kChromiumBundles.end())
+            return AppSource{.bundle = std::move(bundle), .owners = std::move(owners), .match = Match::BundleOrFamily};
+        if (const auto pwa = bundle.find(".app."); pwa != std::string::npos) {
+            owners = running(bundle.substr(0, pwa));
+            if (owners.size() != 1) {
+                LOG_WARNING() << "system audio: cannot tell which browser runs " << bundle
+                              << ", so its sound is not shared";
+                return std::nullopt;
+            }
+        }
+        return AppSource{.bundle = std::string(*chromium),
+                         .owners = std::move(owners),
+                         .match = Match::BundleAndFamily};
+    }
+
+    std::optional<AppSource> process_source(const std::string& id) {
+        pid_t pid = 0;
+        const auto [end, error] = std::from_chars(id.data(), id.data() + id.size(), pid);
+        if (error != std::errc{} || end != id.data() + id.size() || pid <= 0) {
+            LOG_WARNING() << "system audio: invalid process id '" << id << "'";
+            return std::nullopt;
+        }
+        if (pid == getpid()) {
+            LOG_INFO() << "system audio: the window is Driscord's, so its sound is not shared";
+            return std::nullopt;
+        }
+        NSRunningApplication* app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        std::string bundle = utf8(app.bundleIdentifier);
+        if (bundle.empty())
+            return AppSource{.bundle = {}, .owners = {pid}, .match = Match::BundleOrFamily};
+        LOG_INFO() << "system audio: capturing " << bundle << " of process " << pid;
+        return app_source(std::move(bundle), {pid});
+    }
+
+    std::optional<AppSource> application_source(const std::string& id) {
+        if (id.empty() || id == utf8(NSBundle.mainBundle.bundleIdentifier)) {
+            LOG_WARNING() << "system audio: application '" << id << "' cannot be captured";
+            return std::nullopt;
+        }
+        LOG_INFO() << "system audio: capturing application " << id;
+        return app_source(id, running(id));
+    }
+
+    constexpr AudioObjectPropertyAddress global(AudioObjectPropertySelector selector) {
+        return {selector, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    }
+
+    template<typename T>
+    std::optional<T> property(AudioObjectID object, AudioObjectPropertySelector selector) {
+        const auto address = global(selector);
+        T value{};
+        UInt32 size = sizeof(value);
+        if (AudioObjectGetPropertyData(object, &address, 0, nullptr, &size, &value) != noErr || size != sizeof(value))
+            return std::nullopt;
+        return value;
+    }
+
+    std::vector<AudioObjectID> process_objects() {
+        const auto address = global(kAudioHardwarePropertyProcessObjectList);
+        UInt32 size = 0;
+        if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &address, 0, nullptr, &size) != noErr)
+            return {};
+        std::vector<AudioObjectID> objects(size / sizeof(AudioObjectID));
+        if (objects.empty() ||
+            AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, nullptr, &size, objects.data()) != noErr)
+            return {};
+        objects.resize(size / sizeof(AudioObjectID));
+        return objects;
+    }
+
+    std::string process_bundle(AudioObjectID object) {
+        const auto bundle = property<CFStringRef>(object, kAudioProcessPropertyBundleID);
+        if (!bundle || !*bundle)
+            return {};
+        std::string text = utf8((__bridge NSString*) *bundle);
+        CFRelease(*bundle);
+        return text;
+    }
+
+    NSArray<NSNumber*>* tapped_objects(const AppSource& source) {
+        NSMutableArray<NSNumber*>* objects = [NSMutableArray array];
+        for (const AudioObjectID object : process_objects()) {
+            const auto pid = property<pid_t>(object, kAudioProcessPropertyPID);
+            if (pid && belongs(source, *pid, process_bundle(object)))
+                [objects addObject:@(object)];
+        }
+        return objects;
+    }
+
+    NSRunningApplication* application(pid_t pid) {
+        NSRunningApplication* app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (!app.bundleIdentifier || app.activationPolicy == NSApplicationActivationPolicyProhibited)
+            return nil;
+        return app;
+    }
+
+    std::optional<AudioCaptureTarget>
+    application_of(pid_t pid, const std::string& bundle, NSArray<NSRunningApplication*>* apps) {
+        NSRunningApplication* owner = application(pid);
+        if (!owner)
+            owner = application(parent_of(pid));
+        for (NSRunningApplication* app in apps) {
+            if (!owner && app.activationPolicy != NSApplicationActivationPolicyProhibited &&
+                same_or_sub_bundle(bundle, utf8(app.bundleIdentifier)))
+                owner = app;
+        }
+        if (owner) {
+            const std::string name = utf8(owner.localizedName);
+            const std::string id = utf8(owner.bundleIdentifier);
+            return AudioCaptureTarget{.scope = AudioCaptureScope::Application,
+                                      .id = id,
+                                      .name = name.empty() ? id : name};
+        }
+        if (bundle.empty())
+            return std::nullopt;
+        const std::string name = utf8([NSRunningApplication runningApplicationWithProcessIdentifier:pid].localizedName);
+        return AudioCaptureTarget{.scope = AudioCaptureScope::Application,
+                                  .id = bundle,
+                                  .name = name.empty() ? bundle : name};
+    }
+
+    std::vector<AudioCaptureTarget> playing_applications() {
+        const std::string own = utf8(NSBundle.mainBundle.bundleIdentifier);
+        NSArray<NSRunningApplication*>* apps = NSWorkspace.sharedWorkspace.runningApplications;
+        std::vector<AudioCaptureTarget> targets;
+        for (const AudioObjectID object : process_objects()) {
+            const auto pid = property<pid_t>(object, kAudioProcessPropertyPID);
+            if (!pid || *pid == getpid() ||
+                property<UInt32>(object, kAudioProcessPropertyIsRunningOutput).value_or(0) == 0)
+                continue;
+            auto target = application_of(*pid, process_bundle(object), apps);
+            if (!target || target->id == own ||
+                std::ranges::find(targets, target->id, &AudioCaptureTarget::id) != targets.end())
+                continue;
+            targets.push_back(std::move(*target));
+        }
+        std::ranges::sort(targets, {}, &AudioCaptureTarget::name);
+        return targets;
+    }
+} // namespace
 
 @interface DRAudioStreamOutput : NSObject <SCStreamOutput>
-@property (nonatomic, assign) SystemAudioCapture::AudioCallback callback;
+- (instancetype)initWithCallback:(SystemAudioCapture::AudioCallback)callback;
 @end
 
 @implementation DRAudioStreamOutput {
+    SystemAudioCapture::AudioCallback _callback;
     std::vector<uint8_t> _listStorage;
     SystemAudioFramer _framer;
 }
 
-- (void)stream:(SCStream*)stream
-    didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
-                   ofType:(SCStreamOutputType)type
-{
-    if (type != SCStreamOutputTypeAudio) {
+- (instancetype)initWithCallback:(SystemAudioCapture::AudioCallback)callback {
+    if ((self = [super init]))
+        _callback = std::move(callback);
+    return self;
+}
+
+- (void)stream:(SCStream*)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type {
+    if (type != SCStreamOutputTypeAudio || !_callback)
         return;
-    }
-    if (!_callback) {
-        return;
-    }
 
     const CMFormatDescriptionRef formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer);
-    const AudioStreamBasicDescription* asbd = formatDesc
-        ? CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc)
-        : nullptr;
-    if (!asbd || asbd->mChannelsPerFrame == 0 || asbd->mBitsPerChannel != 32
-        || !(asbd->mFormatFlags & kAudioFormatFlagIsFloat)) {
+    const AudioStreamBasicDescription* asbd =
+        formatDesc ? CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc) : nullptr;
+    if (!asbd || asbd->mChannelsPerFrame == 0 || asbd->mBitsPerChannel != 32 ||
+        !(asbd->mFormatFlags & kAudioFormatFlagIsFloat))
         return;
-    }
     const size_t frames = static_cast<size_t>(CMSampleBufferGetNumSamples(sampleBuffer));
-    if (frames == 0) {
+    if (frames == 0)
         return;
-    }
 
     size_t listSize = 0;
     if (CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sampleBuffer,
-            &listSize, nullptr, 0, nullptr, nullptr, 0, nullptr)
-        != noErr) {
+                                                                &listSize,
+                                                                nullptr,
+                                                                0,
+                                                                nullptr,
+                                                                nullptr,
+                                                                0,
+                                                                nullptr) != noErr)
         return;
-    }
     _listStorage.resize(listSize);
     auto* list = reinterpret_cast<AudioBufferList*>(_listStorage.data());
     CMBlockBufferRef retained = nullptr;
     if (CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sampleBuffer,
-            nullptr, list, listSize, nullptr, nullptr, 0, &retained)
-        != noErr) {
+                                                                nullptr,
+                                                                list,
+                                                                listSize,
+                                                                nullptr,
+                                                                nullptr,
+                                                                0,
+                                                                &retained) != noErr)
         return;
-    }
 
     const size_t channels = asbd->mChannelsPerFrame;
     const bool planar = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
@@ -70,165 +312,516 @@
     const size_t buffersNeeded = planar ? channels : 1;
     bool complete = list->mNumberBuffers >= buffersNeeded;
     for (size_t b = 0; complete && b < buffersNeeded; ++b) {
-        complete = list->mBuffers[b].mData != nullptr
-            && reinterpret_cast<uintptr_t>(list->mBuffers[b].mData) % alignof(float) == 0
-            && list->mBuffers[b].mDataByteSize >= samplesPerBuffer * sizeof(float);
+        complete = list->mBuffers[b].mData != nullptr &&
+                   reinterpret_cast<uintptr_t>(list->mBuffers[b].mData) % alignof(float) == 0 &&
+                   list->mBuffers[b].mDataByteSize >= samplesPerBuffer * sizeof(float);
     }
     if (complete) {
-        SystemAudioFramer::Channels sources {};
+        SystemAudioFramer::Channels sources{};
         for (size_t out = 0; out < sources.size(); ++out) {
             const size_t channel = std::min(out, channels - 1);
-            sources[out] = planar
-                ? static_cast<const float*>(list->mBuffers[channel].mData)
-                : static_cast<const float*>(list->mBuffers[0].mData) + channel;
+            sources[out] = planar ? static_cast<const float*>(list->mBuffers[channel].mData)
+                                  : static_cast<const float*>(list->mBuffers[0].mData) + channel;
         }
         _framer.push(sources, planar ? 1 : channels, frames, _callback);
     }
-    if (retained) {
+    if (retained)
         CFRelease(retained);
-    }
 }
 
 @end
 
-class SystemAudioCaptureMac : public SystemAudioCapture {
-public:
-    SystemAudioCaptureMac()
-        : audio_queue_(dispatch_queue_create("driscord.system-audio",
-              dispatch_queue_attr_make_with_qos_class(
-                  DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)))
-    {
-    }
+namespace {
+    struct Completion {
+        Completion()
+            : done(dispatch_semaphore_create(0)) {}
 
-    ~SystemAudioCaptureMac() override
-    {
-        stop();
-#if !__has_feature(objc_arc)
-        dispatch_release(audio_queue_);
-#endif
-    }
-
-    bool start(const std::string& target_id, AudioCallback cb) override
-    {
-        if (running_) {
-            return true;
+        ~Completion() {
+            [content release];
+            dispatch_release(done);
         }
 
-        (void)target_id;
-        callback_ = std::move(cb);
+        Completion(const Completion&) = delete;
+        Completion& operator=(const Completion&) = delete;
 
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        __block bool success = false;
-        auto* capture = this;
+        dispatch_semaphore_t const done;
+        SCShareableContent* content = nil;
+        std::string error;
+    };
 
-        [SCShareableContent getShareableContentWithCompletionHandler:^(
-            SCShareableContent* content, NSError* error) {
-            if (error || !content) {
-                LOG_ERROR() << "SCShareableContent error: "
-                            << (error ? [[error localizedDescription] UTF8String]
-                                      : "nil");
-                dispatch_semaphore_signal(sem);
-                return;
-            }
+    class SckAudio final {
+    public:
+        SckAudio(SCStream* stream, DRAudioStreamOutput* output, dispatch_queue_t queue);
+        ~SckAudio();
+        SckAudio(const SckAudio&) = delete;
+        SckAudio& operator=(const SckAudio&) = delete;
 
-            pid_t myPid = [[NSProcessInfo processInfo] processIdentifier];
-            NSMutableArray<SCRunningApplication*>* excludedApps =
-                [NSMutableArray array];
-            for (SCRunningApplication* app in content.applications) {
-                if (app.processID == myPid) {
-                    [excludedApps addObject:app];
-                    break;
-                }
-            }
+        static std::unique_ptr<SckAudio> start(const AppSource* source, SystemAudioCapture::AudioCallback callback);
 
-            SCContentFilter* filter =
-                [[SCContentFilter alloc] initWithDisplay:content.displays.firstObject
-                                   excludingApplications:excludedApps
-                                        exceptingWindows:@[]];
+    private:
+        bool run();
 
-            SCStreamConfiguration* config = [[SCStreamConfiguration alloc] init];
-            config.capturesAudio = YES;
-            config.excludesCurrentProcessAudio = YES;
-            config.sampleRate = driscord::media::kSampleRateHz;
-            config.channelCount = static_cast<NSInteger>(driscord::media::kSystemAudioChannels);
+        SCStream* const stream_;
+        DRAudioStreamOutput* const output_;
+        dispatch_queue_t const queue_;
+    };
 
-            config.width = 2;
-            config.height = 2;
-            config.minimumFrameInterval = CMTimeMake(1, 1);
+    SckAudio::SckAudio(SCStream* stream, DRAudioStreamOutput* output, dispatch_queue_t queue)
+        : stream_(stream)
+        , output_(output)
+        , queue_(queue) {}
 
-            capture->stream_ = [[SCStream alloc] initWithFilter:filter
-                                                  configuration:config
-                                                       delegate:nil];
-            capture->output_ = [[DRAudioStreamOutput alloc] init];
-            capture->output_.callback = capture->callback_;
-
-            NSError* addErr = nil;
-            [capture->stream_ addStreamOutput:capture->output_
-                                         type:SCStreamOutputTypeAudio
-                           sampleHandlerQueue:capture->audio_queue_
-                                        error:&addErr];
-            if (addErr) {
-                LOG_ERROR() << "addStreamOutput error: "
-                            << [[addErr localizedDescription] UTF8String];
-                dispatch_semaphore_signal(sem);
-                return;
-            }
-
-            [capture->stream_ startCaptureWithCompletionHandler:^(NSError* startErr) {
-                if (startErr) {
-                    LOG_ERROR() << "startCapture error: "
-                                << [[startErr localizedDescription] UTF8String];
-                } else {
-                    success = true;
-                }
-                dispatch_semaphore_signal(sem);
-            }];
+    SckAudio::~SckAudio() {
+        const auto stopped = std::make_shared<Completion>();
+        [stream_ stopCaptureWithCompletionHandler:^(NSError*) {
+          dispatch_semaphore_signal(stopped->done);
         }];
-
-        dispatch_semaphore_wait(sem,
-            dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
-
-        if (success) {
-            running_ = true;
-        }
-        return success;
+        if (!wait(stopped->done))
+            LOG_WARNING() << "system audio: ScreenCaptureKit did not stop in time";
+        [stream_ removeStreamOutput:output_ type:SCStreamOutputTypeScreen error:nil];
+        [stream_ removeStreamOutput:output_ type:SCStreamOutputTypeAudio error:nil];
+        [stream_ release];
+        dispatch_sync_f(queue_, nullptr, [](void*) {});
+        [output_ release];
+        dispatch_release(queue_);
     }
 
-    void stop() override
-    {
-        if (!running_) {
+    std::unique_ptr<SckAudio> SckAudio::start(const AppSource* source, SystemAudioCapture::AudioCallback callback) {
+        const auto listed = std::make_shared<Completion>();
+        [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent* content, NSError* error) {
+          listed->content = [content retain];
+          if (!content)
+              listed->error = describe(error);
+          dispatch_semaphore_signal(listed->done);
+        }];
+        if (!wait(listed->done)) {
+            LOG_ERROR() << "system audio: ScreenCaptureKit did not list the applications in time";
+            return nullptr;
+        }
+        SCDisplay* display = listed->content.displays.firstObject;
+        if (!display) {
+            LOG_ERROR() << "system audio: ScreenCaptureKit lists no display: " << listed->error;
+            return nullptr;
+        }
+        NSMutableArray<SCRunningApplication*>* apps = [NSMutableArray array];
+        for (SCRunningApplication* app in listed->content.applications) {
+            if (source ? belongs(*source, app.processID, utf8(app.bundleIdentifier)) : app.processID == getpid())
+                [apps addObject:app];
+        }
+        if (source && apps.count == 0) {
+            LOG_WARNING() << "system audio: ScreenCaptureKit lists no application to capture";
+            return nullptr;
+        }
+        SCContentFilter* filter =
+            source ? [[SCContentFilter alloc] initWithDisplay:display includingApplications:apps exceptingWindows:@[]]
+                   : [[SCContentFilter alloc] initWithDisplay:display excludingApplications:apps exceptingWindows:@[]];
+        SCStreamConfiguration* config = [[SCStreamConfiguration alloc] init];
+        config.capturesAudio = YES;
+        config.excludesCurrentProcessAudio = YES;
+        config.sampleRate = kSampleRateHz;
+        config.channelCount = static_cast<NSInteger>(driscord::media::kSystemAudioChannels);
+        config.width = 2;
+        config.height = 2;
+        config.minimumFrameInterval = CMTimeMake(1, 1);
+        auto capture = std::make_unique<SckAudio>(
+            [[SCStream alloc] initWithFilter:filter configuration:config delegate:nil],
+            [[DRAudioStreamOutput alloc] initWithCallback:std::move(callback)],
+            dispatch_queue_create(
+                "driscord.system-audio",
+                dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)));
+        [filter release];
+        [config release];
+        if (!capture->run())
+            return nullptr;
+        return capture;
+    }
+
+    bool SckAudio::run() {
+        NSError* error = nil;
+        if (![stream_ addStreamOutput:output_ type:SCStreamOutputTypeAudio sampleHandlerQueue:queue_ error:&error] ||
+            ![stream_ addStreamOutput:output_ type:SCStreamOutputTypeScreen sampleHandlerQueue:queue_ error:&error]) {
+            LOG_ERROR() << "system audio: ScreenCaptureKit rejected the output: " << describe(error);
+            return false;
+        }
+        const auto started = std::make_shared<Completion>();
+        [stream_ startCaptureWithCompletionHandler:^(NSError* failure) {
+          if (failure)
+              started->error = describe(failure);
+          dispatch_semaphore_signal(started->done);
+        }];
+        if (!wait(started->done)) {
+            LOG_ERROR() << "system audio: ScreenCaptureKit did not start in time";
+            return false;
+        }
+        if (!started->error.empty()) {
+            LOG_ERROR() << "system audio: ScreenCaptureKit did not start: " << started->error;
+            return false;
+        }
+        return true;
+    }
+
+    class TapReceiver final {
+    public:
+        explicit TapReceiver(SystemAudioCapture::AudioCallback callback);
+
+        void set_rate(int rate_hz) noexcept;
+        void receive(const AudioBufferList& input);
+        void detach();
+
+    private:
+        void resample(size_t chunk);
+
+        std::mutex mutex_;
+        SystemAudioCapture::AudioCallback callback_;
+        std::atomic<int> rate_hz_{0};
+        int input_rate_hz_ = 0;
+        size_t pending_frames_ = 0;
+        std::array<std::vector<float>, SystemAudioFramer::kChannels> pending_;
+        std::array<std::array<float, kFramesPer10ms>, SystemAudioFramer::kChannels> resampled_{};
+        std::array<webrtc::PushResampler<float>, SystemAudioFramer::kChannels> resamplers_;
+        SystemAudioFramer framer_;
+    };
+
+    TapReceiver::TapReceiver(SystemAudioCapture::AudioCallback callback)
+        : callback_(std::move(callback)) {}
+
+    void TapReceiver::set_rate(int rate_hz) noexcept { rate_hz_.store(rate_hz, std::memory_order_relaxed); }
+
+    void TapReceiver::detach() {
+        std::scoped_lock lock(mutex_);
+        callback_ = nullptr;
+    }
+
+    void TapReceiver::receive(const AudioBufferList& input) {
+        std::scoped_lock lock(mutex_);
+        if (!callback_ || input.mNumberBuffers == 0)
+            return;
+        const bool planar = input.mNumberBuffers > 1;
+        const size_t stride = planar ? 1 : input.mBuffers[0].mNumberChannels;
+        if (stride == 0)
+            return;
+        const size_t frames = input.mBuffers[0].mDataByteSize / (sizeof(float) * stride);
+        SystemAudioFramer::Channels sources{};
+        for (size_t channel = 0; channel < sources.size(); ++channel) {
+            const AudioBuffer& buffer =
+                input.mBuffers[planar ? std::min<size_t>(channel, input.mNumberBuffers - 1) : 0];
+            if (!buffer.mData || buffer.mDataByteSize < frames * stride * sizeof(float))
+                return;
+            sources[channel] = static_cast<const float*>(buffer.mData) + (planar ? 0 : std::min(channel, stride - 1));
+        }
+        const int rate = rate_hz_.load(std::memory_order_relaxed);
+        if (rate != input_rate_hz_) {
+            input_rate_hz_ = rate;
+            pending_frames_ = 0;
+            framer_.reset();
+            for (auto& channel : pending_) channel.assign(rate > 0 ? static_cast<size_t>(rate / 100) : 0, 0.0f);
+        }
+        if (rate == kSampleRateHz) {
+            framer_.push(sources, stride, frames, callback_);
             return;
         }
-        running_ = false;
-
-        if (stream_) {
-            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            [stream_ stopCaptureWithCompletionHandler:^(NSError*) {
-                dispatch_semaphore_signal(sem);
-            }];
-            dispatch_semaphore_wait(
-                sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
-            stream_ = nil;
+        if (rate <= 0 || rate % 100 != 0)
+            return;
+        const size_t chunk = static_cast<size_t>(rate / 100);
+        for (size_t done = 0; done < frames;) {
+            const size_t take = std::min(frames - done, chunk - pending_frames_);
+            for (size_t channel = 0; channel < sources.size(); ++channel) {
+                for (size_t frame = 0; frame < take; ++frame)
+                    pending_[channel][pending_frames_ + frame] = sources[channel][(done + frame) * stride];
+            }
+            done += take;
+            pending_frames_ += take;
+            if (pending_frames_ == chunk) {
+                pending_frames_ = 0;
+                resample(chunk);
+            }
         }
-        output_ = nil;
     }
 
-private:
-    AudioCallback callback_;
-    std::atomic<bool> running_ { false };
-    dispatch_queue_t audio_queue_ = nullptr;
-    SCStream* stream_ = nil;
-    DRAudioStreamOutput* output_ = nil;
-};
+    void TapReceiver::resample(size_t chunk) {
+        for (size_t channel = 0; channel < resamplers_.size(); ++channel) {
+            resamplers_[channel].Resample(webrtc::MonoView<const float>(pending_[channel].data(), chunk),
+                                          webrtc::MonoView<float>(resampled_[channel]));
+        }
+        const SystemAudioFramer::Channels channels{resampled_[0].data(), resampled_[1].data()};
+        framer_.push(channels, 1, kFramesPer10ms, callback_);
+    }
 
-std::vector<AudioCaptureTarget> SystemAudioCapture::list_sinks()
-{
+    OSStatus deliver(AudioObjectID,
+                     const AudioTimeStamp*,
+                     const AudioBufferList* input,
+                     const AudioTimeStamp*,
+                     AudioBufferList*,
+                     const AudioTimeStamp*,
+                     void* receiver) {
+        if (input)
+            static_cast<TapReceiver*>(receiver)->receive(*input);
+        return noErr;
+    }
+
+    class ProcessTap final {
+    public:
+        ProcessTap(AppSource source, SystemAudioCapture::AudioCallback callback);
+        ~ProcessTap();
+        ProcessTap(const ProcessTap&) = delete;
+        ProcessTap& operator=(const ProcessTap&) = delete;
+
+        static std::shared_ptr<ProcessTap> start(AppSource source, SystemAudioCapture::AudioCallback callback);
+
+    private:
+        enum class State
+        {
+            Opening,
+            Running,
+            Failed,
+        };
+
+        bool create();
+        void open();
+        void refresh();
+        void sync_rate();
+        std::array<std::pair<AudioObjectID, AudioObjectPropertySelector>, 3> listened() const;
+
+        const AppSource source_;
+        std::unique_ptr<TapReceiver> receiver_;
+        dispatch_queue_t const queue_;
+        dispatch_semaphore_t const opened_;
+        State state_ = State::Opening;
+        CATapDescription* description_ = nil;
+        AudioObjectID tap_ = kAudioObjectUnknown;
+        AudioObjectID aggregate_ = kAudioObjectUnknown;
+        AudioDeviceIOProcID io_proc_ = nullptr;
+        AudioObjectPropertyListenerBlock listener_ = nil;
+    };
+
+    ProcessTap::ProcessTap(AppSource source, SystemAudioCapture::AudioCallback callback)
+        : source_(std::move(source))
+        , receiver_(std::make_unique<TapReceiver>(std::move(callback)))
+        , queue_(dispatch_queue_create(
+              "driscord.system-audio-tap",
+              dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)))
+        , opened_(dispatch_semaphore_create(0)) {}
+
+    ProcessTap::~ProcessTap() {
+        if (listener_) {
+            for (const auto& [object, selector] : listened()) {
+                const auto address = global(selector);
+                AudioObjectRemovePropertyListenerBlock(object, &address, queue_, listener_);
+            }
+            Block_release(listener_);
+        }
+        receiver_->detach();
+        bool released = true;
+        if (io_proc_) {
+            released = AudioDeviceStop(aggregate_, io_proc_) == noErr;
+            released = AudioDeviceDestroyIOProcID(aggregate_, io_proc_) == noErr && released;
+        }
+        if (aggregate_ != kAudioObjectUnknown)
+            AudioHardwareDestroyAggregateDevice(aggregate_);
+        if (tap_ != kAudioObjectUnknown) {
+            if (@available(macOS 14.2, *))
+                AudioHardwareDestroyProcessTap(tap_);
+        }
+        [description_ release];
+        dispatch_release(opened_);
+        dispatch_release(queue_);
+        if (!released) {
+            LOG_WARNING() << "system audio: Core Audio did not release the tap's IO, so its receiver stays behind";
+            (void) receiver_.release();
+        }
+    }
+
+    std::shared_ptr<ProcessTap> ProcessTap::start(AppSource source, SystemAudioCapture::AudioCallback callback) {
+        const auto tap = std::make_shared<ProcessTap>(std::move(source), std::move(callback));
+        if (!tap->create())
+            return nullptr;
+        dispatch_async(tap->queue_, ^{
+          tap->open();
+        });
+        if (!wait(tap->opened_)) {
+            LOG_WARNING() << "system audio: Core Audio did not start the tap in time; macOS may still be asking to "
+                             "allow System Audio Recording";
+            tap->receiver_->detach();
+            return nullptr;
+        }
+        if (tap->state_ != State::Running)
+            return nullptr;
+        const std::weak_ptr<ProcessTap> weak = tap;
+        AudioObjectPropertyListenerBlock listener = Block_copy(^(UInt32, const AudioObjectPropertyAddress*) {
+          if (const auto alive = weak.lock())
+              alive->refresh();
+        });
+        tap->listener_ = listener;
+        for (const auto& [object, selector] : tap->listened()) {
+            const auto address = global(selector);
+            if (const OSStatus status = AudioObjectAddPropertyListenerBlock(object, &address, tap->queue_, listener);
+                status != noErr)
+                LOG_WARNING() << "system audio: cannot follow tap property " << selector << ": " << status;
+        }
+        dispatch_async(tap->queue_, ^{
+          const auto address = global(kAudioHardwarePropertyProcessObjectList);
+          listener(1, &address);
+        });
+        return tap;
+    }
+
+    std::array<std::pair<AudioObjectID, AudioObjectPropertySelector>, 3> ProcessTap::listened() const {
+        return {{
+            {kAudioObjectSystemObject, kAudioHardwarePropertyProcessObjectList},
+            {tap_, kAudioTapPropertyFormat},
+            {aggregate_, kAudioDevicePropertyNominalSampleRate},
+        }};
+    }
+
+    bool ProcessTap::create() {
+        NSArray<NSNumber*>* objects = tapped_objects(source_);
+        if (objects.count == 0)
+            LOG_INFO() << "system audio: the application plays nothing yet, so its share starts silent";
+        description_ = [[CATapDescription alloc] initStereoMixdownOfProcesses:objects];
+        description_.name = @"Driscord screen share";
+        description_.privateTap = YES;
+        description_.muteBehavior = CATapUnmuted;
+        OSStatus status = kAudioHardwareUnsupportedOperationError;
+        if (@available(macOS 14.2, *))
+            status = AudioHardwareCreateProcessTap(description_, &tap_);
+        if (status != noErr || tap_ == kAudioObjectUnknown) {
+            LOG_WARNING() << "system audio: cannot create a process tap: " << status;
+            tap_ = kAudioObjectUnknown;
+            return false;
+        }
+        NSDictionary* properties = @{
+            @kAudioAggregateDeviceNameKey: @"Driscord screen share",
+            @kAudioAggregateDeviceUIDKey: [NSUUID UUID].UUIDString,
+            @kAudioAggregateDeviceIsPrivateKey: @YES,
+            @kAudioAggregateDeviceTapAutoStartKey: @NO,
+            @kAudioAggregateDeviceTapListKey: @[@{
+                @kAudioSubTapUIDKey: description_.UUID.UUIDString,
+                @kAudioSubTapDriftCompensationKey: @YES,
+            }],
+        };
+        status = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef) properties, &aggregate_);
+        if (status != noErr || aggregate_ == kAudioObjectUnknown) {
+            LOG_WARNING() << "system audio: cannot create the tap's aggregate device: " << status;
+            aggregate_ = kAudioObjectUnknown;
+            return false;
+        }
+        sync_rate();
+        return true;
+    }
+
+    void ProcessTap::open() {
+        OSStatus status = AudioDeviceCreateIOProcID(aggregate_, &deliver, receiver_.get(), &io_proc_);
+        if (status != noErr)
+            io_proc_ = nullptr;
+        else
+            status = AudioDeviceStart(aggregate_, io_proc_);
+        if (status != noErr)
+            LOG_WARNING() << "system audio: cannot start the process tap: " << status;
+        state_ = status == noErr ? State::Running : State::Failed;
+        dispatch_semaphore_signal(opened_);
+    }
+
+    void ProcessTap::refresh() {
+        @autoreleasepool {
+            sync_rate();
+            NSArray<NSNumber*>* objects = tapped_objects(source_);
+            if ([[NSSet setWithArray:objects] isEqualToSet:[NSSet setWithArray:description_.processes]])
+                return;
+            description_.processes = objects;
+            const auto address = global(kAudioTapPropertyDescription);
+            CATapDescription* description = description_;
+            if (const OSStatus status =
+                    AudioObjectSetPropertyData(tap_, &address, 0, nullptr, sizeof(description), &description);
+                status != noErr)
+                LOG_WARNING() << "system audio: cannot update the tapped processes: " << status;
+        }
+    }
+
+    void ProcessTap::sync_rate() {
+        const auto format = property<AudioStreamBasicDescription>(tap_, kAudioTapPropertyFormat);
+        if (!format || format->mFormatID != kAudioFormatLinearPCM ||
+            !(format->mFormatFlags & kAudioFormatFlagIsFloat) || format->mBitsPerChannel != 32 ||
+            format->mSampleRate <= 0) {
+            LOG_WARNING() << "system audio: the process tap has no 32-bit float format";
+            receiver_->set_rate(0);
+            return;
+        }
+        const Float64 tap_rate = format->mSampleRate;
+        const auto address = global(kAudioDevicePropertyNominalSampleRate);
+        if (property<Float64>(aggregate_, kAudioDevicePropertyNominalSampleRate) != tap_rate)
+            AudioObjectSetPropertyData(aggregate_, &address, 0, nullptr, sizeof(tap_rate), &tap_rate);
+        const Float64 rate = property<Float64>(aggregate_, kAudioDevicePropertyNominalSampleRate).value_or(0);
+        if (rate != tap_rate)
+            LOG_WARNING() << "system audio: the tap plays at " << tap_rate << " Hz, its device runs at " << rate
+                          << " Hz";
+        receiver_->set_rate(static_cast<int>(rate));
+    }
+
+    class SystemAudioCaptureMac final : public SystemAudioCapture {
+    public:
+        ~SystemAudioCaptureMac() override;
+
+        bool start(AudioCaptureScope scope, const std::string& id, AudioCallback cb) override;
+        void stop() override;
+
+    private:
+        bool start_application(const std::optional<AppSource>& source, AudioCallback cb);
+
+        std::unique_ptr<SckAudio> screen_capture_kit_;
+        std::shared_ptr<ProcessTap> tap_;
+    };
+
+    SystemAudioCaptureMac::~SystemAudioCaptureMac() { stop(); }
+
+    bool SystemAudioCaptureMac::start(AudioCaptureScope scope, const std::string& id, AudioCallback cb) {
+        if (screen_capture_kit_ || tap_)
+            return true;
+        @autoreleasepool {
+            switch (scope) {
+                case AudioCaptureScope::Everything:
+                    screen_capture_kit_ = SckAudio::start(nullptr, std::move(cb));
+                    return screen_capture_kit_ != nullptr;
+                case AudioCaptureScope::Process:
+                    return start_application(process_source(id), std::move(cb));
+                case AudioCaptureScope::Application:
+                    return start_application(application_source(id), std::move(cb));
+                case AudioCaptureScope::Device:
+                    LOG_INFO() << "system audio: macOS captures applications, not an output device";
+                    return false;
+            }
+            LOG_ERROR() << "system audio: unknown capture scope " << static_cast<int>(scope);
+            return false;
+        }
+    }
+
+    bool SystemAudioCaptureMac::start_application(const std::optional<AppSource>& source, AudioCallback cb) {
+        if (!source)
+            return false;
+        if (@available(macOS 14.2, *)) {
+            tap_ = ProcessTap::start(*source, std::move(cb));
+            return tap_ != nullptr;
+        }
+        screen_capture_kit_ = SckAudio::start(&*source, std::move(cb));
+        return screen_capture_kit_ != nullptr;
+    }
+
+    void SystemAudioCaptureMac::stop() {
+        @autoreleasepool {
+            screen_capture_kit_.reset();
+            tap_.reset();
+        }
+    }
+} // namespace
+
+std::vector<AudioCaptureTarget> SystemAudioCapture::list_targets() {
+    if (@available(macOS 14.2, *)) {
+        @autoreleasepool {
+            return playing_applications();
+        }
+    }
     return {};
 }
 
-std::unique_ptr<SystemAudioCapture> SystemAudioCapture::create()
-{
-    return std::make_unique<SystemAudioCaptureMac>();
-}
+std::unique_ptr<SystemAudioCapture> SystemAudioCapture::create() { return std::make_unique<SystemAudioCaptureMac>(); }
 
 #endif

@@ -6,11 +6,17 @@
 #include "media/audio/format.hpp"
 #include "media/audio/system/mixer.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
+#include <cstring>
+#include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 
@@ -62,21 +68,109 @@ namespace {
         return spec;
     }
 
-    bool is_own_stream(const pa_proplist* properties) {
-        const char* pid = properties ? pa_proplist_gets(properties, PA_PROP_APPLICATION_PROCESS_ID) : nullptr;
-        return pid && std::to_string(getpid()) == pid;
+    constexpr const char* kPortalAppId = "pipewire.access.portal.app_id";
+    constexpr const char* kPortalInstanceId = "pipewire.access.portal.instance_id";
+
+    struct Sandbox {
+        std::string application;
+        std::string instance;
+    };
+
+    std::string property(const pa_proplist* properties, const char* key) {
+        const char* value = properties ? pa_proplist_gets(properties, key) : nullptr;
+        return value ? value : std::string();
+    }
+
+    pid_t parse_pid(std::string_view text) {
+        pid_t pid = 0;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), pid);
+        return error == std::errc{} && end == text.data() + text.size() && pid > 0 ? pid : 0;
+    }
+
+    pid_t stream_process(const pa_proplist* properties) {
+        return parse_pid(property(properties, PA_PROP_APPLICATION_PROCESS_ID));
+    }
+
+    bool sandboxed(const pa_proplist* properties) { return !property(properties, kPortalAppId).empty(); }
+
+    pid_t parent_process(pid_t pid) {
+        std::ifstream file("/proc/" + std::to_string(pid) + "/stat");
+        std::string stat;
+        std::getline(file, stat);
+        const auto name_end = stat.rfind(')');
+        pid_t parent = 0;
+        if (name_end != std::string::npos && name_end + 4 < stat.size())
+            std::from_chars(stat.data() + name_end + 4, stat.data() + stat.size(), parent);
+        return parent;
+    }
+
+    bool in_process_tree(pid_t pid, pid_t root) {
+        for (; pid > 0; pid = parent_process(pid)) {
+            if (pid == root)
+                return true;
+        }
+        return false;
+    }
+
+    std::optional<Sandbox> flatpak_sandbox(const std::string& root) {
+        std::ifstream file(root + "/.flatpak-info");
+        if (!file)
+            return std::nullopt;
+        Sandbox sandbox;
+        std::string section;
+        for (std::string line; std::getline(file, line);) {
+            if (line.starts_with('['))
+                section = line;
+            else if (section == "[Application]" && line.starts_with("name="))
+                sandbox.application = line.substr(std::strlen("name="));
+            else if (section == "[Instance]" && line.starts_with("instance-id="))
+                sandbox.instance = line.substr(std::strlen("instance-id="));
+        }
+        return sandbox;
+    }
+
+    bool in_sandbox(const pa_proplist* properties, const Sandbox& sandbox) {
+        if (!sandbox.instance.empty())
+            return property(properties, kPortalInstanceId) == sandbox.instance;
+        return !sandbox.application.empty() && property(properties, kPortalAppId) == sandbox.application;
+    }
+
+    bool own_stream(const pa_proplist* properties) {
+        static const std::string own_instance = flatpak_sandbox("/proc/self/root").value_or(Sandbox{}).instance;
+        return stream_process(properties) == getpid() &&
+               (!sandboxed(properties) || property(properties, kPortalInstanceId) == own_instance);
+    }
+
+    std::string application_key(const pa_proplist* properties) {
+        if (auto app = property(properties, kPortalAppId); !app.empty())
+            return "flatpak:" + app;
+        if (auto name = property(properties, PA_PROP_APPLICATION_NAME); !name.empty())
+            return "name:" + name;
+        if (auto binary = property(properties, PA_PROP_APPLICATION_PROCESS_BINARY); !binary.empty())
+            return "binary:" + binary;
+        return {};
+    }
+
+    std::string application_label(const pa_proplist* properties) {
+        for (const char* key : {PA_PROP_APPLICATION_NAME, kPortalAppId, PA_PROP_APPLICATION_PROCESS_BINARY}) {
+            if (auto label = property(properties, key); !label.empty())
+                return label;
+        }
+        return {};
     }
 
     class SystemAudioCaptureLinux : public SystemAudioCapture {
     public:
         ~SystemAudioCaptureLinux() override { stop(); }
 
-        bool start(const std::string& target_id, AudioCallback cb) override {
+        bool start(AudioCaptureScope scope, const std::string& id, AudioCallback cb) override {
             if (running_) {
                 return true;
             }
+            if (!select(scope, id)) {
+                return false;
+            }
             callback_ = std::move(cb);
-            target_name_ = target_id;
             if (!connect()) {
                 teardown();
                 return false;
@@ -104,6 +198,63 @@ namespace {
             pa_stream* stream = nullptr;
         };
 
+        bool select(AudioCaptureScope scope, const std::string& id) {
+            scope_ = scope;
+            target_ = id;
+            process_ = 0;
+            sandbox_.reset();
+            sink_index_ = PA_INVALID_INDEX;
+            switch (scope) {
+                case AudioCaptureScope::Everything:
+                    return true;
+                case AudioCaptureScope::Process:
+                    return select_process(id);
+                case AudioCaptureScope::Application:
+                case AudioCaptureScope::Device:
+                    return !id.empty();
+            }
+            LOG_ERROR() << "system audio: unknown capture scope " << static_cast<int>(scope);
+            return false;
+        }
+
+        bool select_process(const std::string& id) {
+            process_ = parse_pid(id);
+            if (process_ == 0) {
+                return false;
+            }
+            sandbox_ = flatpak_sandbox("/proc/" + std::to_string(process_) + "/root");
+            if (sandbox_ && sandbox_->instance.empty() && sandbox_->application.empty()) {
+                LOG_WARNING() << "system audio: Flatpak process " << process_ << " names no application";
+                return false;
+            }
+            return true;
+        }
+
+        bool wanted(const pa_sink_input_info& info) const {
+            if (own_stream(info.proplist)) {
+                return false;
+            }
+            switch (scope_) {
+                case AudioCaptureScope::Everything:
+                    return true;
+                case AudioCaptureScope::Process:
+                    return from_process(info.proplist);
+                case AudioCaptureScope::Application:
+                    return application_key(info.proplist) == target_;
+                case AudioCaptureScope::Device:
+                    return info.sink == sink_index_;
+            }
+            LOG_ERROR() << "system audio: unknown capture scope " << static_cast<int>(scope_);
+            return false;
+        }
+
+        bool from_process(const pa_proplist* properties) const {
+            if (sandbox_) {
+                return in_sandbox(properties, *sandbox_);
+            }
+            return !sandboxed(properties) && in_process_tree(stream_process(properties), process_);
+        }
+
         bool connect() {
             loop_ = pa_threaded_mainloop_new();
             if (!loop_) {
@@ -123,7 +274,7 @@ namespace {
             }
 
             pa_threaded_mainloop_lock(loop_);
-            const bool ready = wait_until_ready() && resolve_target_blocking();
+            const bool ready = wait_until_ready() && (scope_ != AudioCaptureScope::Device || resolve_sink_blocking());
             if (ready) {
                 pa_context_set_subscribe_callback(context_, &on_subscription, this);
                 unref(pa_context_subscribe(context_, PA_SUBSCRIPTION_MASK_SINK_INPUT, nullptr, nullptr));
@@ -187,15 +338,12 @@ namespace {
             }
         }
 
-        bool resolve_target_blocking() {
-            if (target_name_.empty()) {
-                return true;
-            }
-            if (!wait_for(pa_context_get_sink_info_by_name(context_, target_name_.c_str(), &on_sink_info, this))) {
+        bool resolve_sink_blocking() {
+            if (!wait_for(pa_context_get_sink_info_by_name(context_, target_.c_str(), &on_sink_info, this))) {
                 return false;
             }
             if (sink_index_ == PA_INVALID_INDEX) {
-                LOG_ERROR() << "system audio: no sink named '" << target_name_ << "'";
+                LOG_ERROR() << "system audio: no sink named '" << target_ << "'";
                 return false;
             }
             return true;
@@ -204,13 +352,13 @@ namespace {
         void scan_inputs() { unref(pa_context_get_sink_input_info_list(context_, &on_sink_input, this)); }
 
         void consider(const pa_sink_input_info& info) {
-            const bool wanted = !is_own_stream(info.proplist) && (target_name_.empty() || info.sink == sink_index_);
+            const bool capture = wanted(info);
             const auto found = inputs_.find(info.index);
-            if (found != inputs_.end() && (!wanted || found->second->sink != info.sink)) {
+            if (found != inputs_.end() && (!capture || found->second->sink != info.sink)) {
                 close_stream(*found->second);
                 inputs_.erase(found);
             }
-            if (wanted && !inputs_.contains(info.index)) {
+            if (capture && !inputs_.contains(info.index)) {
                 open_stream(info.index, info.sink);
             }
         }
@@ -321,7 +469,10 @@ namespace {
         }
 
         AudioCallback callback_;
-        std::string target_name_;
+        AudioCaptureScope scope_ = AudioCaptureScope::Everything;
+        std::string target_;
+        pid_t process_ = 0;
+        std::optional<Sandbox> sandbox_;
         std::atomic<bool> running_{false};
         std::thread mix_thread_;
         SystemAudioMixer mixer_{kPrebufferFrames, kMaxBufferedFrames};
@@ -342,8 +493,24 @@ namespace {
                pa_mainloop_dispatch(ml) >= 0;
     }
 
-    template<typename F>
-    bool pa_enumerate(const char* ctx_name, F&& issue_op) {
+    bool pa_finish(pa_mainloop* ml, pa_operation* issued, std::chrono::steady_clock::time_point deadline) {
+        PaOperationPtr op{issued};
+        if (!op) {
+            LOG_ERROR() << "PA operation could not be issued";
+            return false;
+        }
+        while (pa_operation_get_state(op.get()) == PA_OPERATION_RUNNING) {
+            if (!pa_iterate_until(ml, deadline)) {
+                LOG_WARNING() << "PulseAudio did not list in time; the audio target list is partial";
+                pa_operation_cancel(op.get());
+                return false;
+            }
+        }
+        return true;
+    }
+
+    template<typename... Issue>
+    bool pa_enumerate(const char* ctx_name, const Issue&... issue) {
         const auto deadline = std::chrono::steady_clock::now() + kPaEnumerateTimeout;
         PaMainloopPtr ml{pa_mainloop_new()};
         if (!ml) {
@@ -377,30 +544,30 @@ namespace {
             }
         }
 
-        PaOperationPtr op{issue_op(ctx.get())};
-        if (!op) {
-            LOG_ERROR() << "PA operation could not be issued";
-            return false;
-        }
-
-        while (pa_operation_get_state(op.get()) == PA_OPERATION_RUNNING) {
-            if (!pa_iterate_until(ml.get(), deadline)) {
-                LOG_WARNING() << "PulseAudio did not list in time; the audio target list is partial";
-                pa_operation_cancel(op.get());
-                return false;
-            }
-        }
-
-        return true;
+        return (pa_finish(ml.get(), issue(ctx.get()), deadline) && ...);
     }
 } // namespace
 
 std::unique_ptr<SystemAudioCapture> SystemAudioCapture::create() { return std::make_unique<SystemAudioCaptureLinux>(); }
 
-std::vector<AudioCaptureTarget> SystemAudioCapture::list_sinks() {
+std::vector<AudioCaptureTarget> SystemAudioCapture::list_targets() {
     std::vector<AudioCaptureTarget> targets;
 
-    static constexpr auto cb = [](pa_context*, const pa_sink_info* i, int is_last, void* ud) {
+    static constexpr auto on_input = [](pa_context*, const pa_sink_input_info* i, int is_last, void* ud) {
+        if (is_last != 0 || !i || own_stream(i->proplist)) {
+            return;
+        }
+        auto key = application_key(i->proplist);
+        auto& listed = *static_cast<std::vector<AudioCaptureTarget>*>(ud);
+        if (key.empty() || std::ranges::find(listed, key, &AudioCaptureTarget::id) != listed.end()) {
+            return;
+        }
+        listed.push_back(AudioCaptureTarget{.scope = AudioCaptureScope::Application,
+                                            .id = std::move(key),
+                                            .name = application_label(i->proplist)});
+    };
+
+    static constexpr auto on_sink = [](pa_context*, const pa_sink_info* i, int is_last, void* ud) {
         if (is_last > 0) {
             return;
         }
@@ -411,11 +578,14 @@ std::vector<AudioCaptureTarget> SystemAudioCapture::list_sinks() {
         if (i->monitor_source == PA_INVALID_INDEX) {
             return;
         }
-        static_cast<std::vector<AudioCaptureTarget>*>(ud)->emplace_back(AudioCaptureTarget{i->name, i->description});
+        static_cast<std::vector<AudioCaptureTarget>*>(ud)->emplace_back(
+            AudioCaptureTarget{.scope = AudioCaptureScope::Device, .id = i->name, .name = i->description});
     };
 
-    pa_enumerate("driscord_sink_lister",
-                 [&](pa_context* ctx) { return pa_context_get_sink_info_list(ctx, cb, &targets); });
+    pa_enumerate(
+        "driscord_target_lister",
+        [&](pa_context* ctx) { return pa_context_get_sink_input_info_list(ctx, on_input, &targets); },
+        [&](pa_context* ctx) { return pa_context_get_sink_info_list(ctx, on_sink, &targets); });
 
     return targets;
 }

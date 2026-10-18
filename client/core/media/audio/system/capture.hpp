@@ -13,7 +13,16 @@
 #include <string>
 #include <vector>
 
+enum class AudioCaptureScope
+{
+    Everything,
+    Process,
+    Application,
+    Device,
+};
+
 struct AudioCaptureTarget {
+    AudioCaptureScope scope = AudioCaptureScope::Everything;
     std::string id;
     std::string name;
 };
@@ -24,10 +33,10 @@ public:
 
     static std::unique_ptr<SystemAudioCapture> create();
 
-    static std::vector<AudioCaptureTarget> list_sinks();
+    static std::vector<AudioCaptureTarget> list_targets();
 
     virtual ~SystemAudioCapture() = default;
-    virtual bool start(const std::string& target_id, AudioCallback cb) = 0;
+    virtual bool start(AudioCaptureScope scope, const std::string& id, AudioCallback cb) = 0;
     virtual void stop() = 0;
 };
 
