@@ -1,0 +1,20 @@
+#include "media/audio/system/capture.hpp"
+#include "utils/log.hpp"
+
+namespace {
+    class UnsupportedSystemAudioCapture final : public SystemAudioCapture {
+    public:
+        bool start(AudioCaptureScope, const std::string&, AudioCallback) override {
+            LOG_WARNING() << "System audio sharing is unavailable on this platform";
+            return false;
+        }
+
+        void stop() override {}
+    };
+} // namespace
+
+std::unique_ptr<SystemAudioCapture> SystemAudioCapture::create() {
+    return std::make_unique<UnsupportedSystemAudioCapture>();
+}
+
+std::vector<AudioCaptureTarget> SystemAudioCapture::list_targets() { return {}; }
