@@ -762,6 +762,7 @@ namespace {
         ~SystemAudioCaptureMac() override;
 
         bool start(AudioCaptureScope scope, const std::string& id, AudioCallback cb) override;
+        bool own_audio_excluded() const override;
         void stop() override;
 
     private:
@@ -772,6 +773,8 @@ namespace {
     };
 
     SystemAudioCaptureMac::~SystemAudioCaptureMac() { stop(); }
+
+    bool SystemAudioCaptureMac::own_audio_excluded() const { return false; }
 
     bool SystemAudioCaptureMac::start(AudioCaptureScope scope, const std::string& id, AudioCallback cb) {
         if (screen_capture_kit_ || tap_)

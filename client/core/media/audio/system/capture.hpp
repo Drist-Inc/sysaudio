@@ -37,6 +37,8 @@ public:
 
     virtual ~SystemAudioCapture() = default;
     virtual bool start(AudioCaptureScope scope, const std::string& id, AudioCallback cb) = 0;
+    // True only when the last start refused this Driscord process itself.
+    [[nodiscard]] virtual bool own_audio_excluded() const = 0;
     virtual void stop() = 0;
 };
 

@@ -160,6 +160,7 @@ public:
         if (running_) {
             return true;
         }
+        own_audio_excluded_ = false;
         callback_ = std::move(cb);
         co_initialized_ = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
         if (!open(scope, id) || !start_client()) {
@@ -170,6 +171,8 @@ public:
         thread_ = std::thread([this] { capture_loop(); });
         return true;
     }
+
+    bool own_audio_excluded() const override { return own_audio_excluded_; }
 
     void stop() override {
         if (!running_) {
@@ -217,6 +220,7 @@ private:
             return false;
         }
         if (tree_holds_driscord(pid)) {
+            own_audio_excluded_ = pid == GetCurrentProcessId();
             LOG_INFO() << "system audio: process " << pid << " is Driscord or launched it, so its sound is not shared";
             return false;
         }
@@ -392,6 +396,7 @@ private:
 
     AudioCallback callback_;
     std::atomic<bool> running_{false};
+    bool own_audio_excluded_ = false;
     bool co_initialized_ = false;
     IAudioClient* audio_client_ = nullptr;
     IAudioCaptureClient* capture_client_ = nullptr;
