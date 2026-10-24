@@ -37,6 +37,7 @@ public:
 
     virtual ~SystemAudioCapture() = default;
     virtual bool start(AudioCaptureScope scope, const std::string& id, AudioCallback cb) = 0;
+    [[nodiscard]] virtual bool own_audio_excluded() const = 0;
     virtual void stop() = 0;
 };
 

@@ -9,6 +9,8 @@ namespace {
             return false;
         }
 
+        bool own_audio_excluded() const override { return false; }
+
         void stop() override {}
     };
 } // namespace

@@ -180,6 +180,8 @@ namespace {
             return true;
         }
 
+        bool own_audio_excluded() const override { return false; }
+
         void stop() override {
             if (!running_.exchange(false)) {
                 return;
