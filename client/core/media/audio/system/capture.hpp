@@ -19,6 +19,7 @@ enum class AudioCaptureScope
     Process,
     Application,
     Device,
+    EchoReference,
 };
 
 struct AudioCaptureTarget {

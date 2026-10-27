@@ -17,8 +17,10 @@
 #endif
 #include <audioclientactivationparams.h>
 
+#include "media/audio/devices/selection.hpp"
 #include "media/audio/format.hpp"
 #include "media/audio/system/process_win.hpp"
+#include "rtc_base/string_utils.h"
 
 #include <algorithm>
 #include <atomic>
@@ -194,6 +196,8 @@ private:
                 return open_everything();
             case AudioCaptureScope::Process:
                 return open_process(id);
+            case AudioCaptureScope::EchoReference:
+                return open_output(id);
             case AudioCaptureScope::Application:
             case AudioCaptureScope::Device:
                 LOG_INFO() << "system audio: Windows captures everything or one process tree only";
@@ -210,6 +214,32 @@ private:
         }
         LOG_WARNING() << "system audio: self-excluding process loopback is unavailable, so no sound is shared";
         return false;
+    }
+
+    bool open_output(const std::string& id) {
+        ComPtr<IMMDeviceEnumerator> enumerator;
+        ComPtr<IMMDevice> device;
+        HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator),
+                                      nullptr,
+                                      CLSCTX_ALL,
+                                      IID_PPV_ARGS(enumerator.GetAddressOf()));
+        if (FAILED(hr))
+            return false;
+        if (id == driscord::media::kDefaultAudioDeviceId) {
+            hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, device.GetAddressOf());
+        } else if (std::string_view(id).starts_with("guid:")) {
+            const auto endpoint = webrtc::ToUtf16(id.substr(5));
+            hr = enumerator->GetDevice(endpoint.c_str(), device.GetAddressOf());
+        } else {
+            LOG_WARNING() << "echo reference: cannot resolve output " << id;
+            return false;
+        }
+        if (FAILED(hr) || FAILED(device->Activate(__uuidof(IAudioClient),
+                                                  CLSCTX_ALL,
+                                                  nullptr,
+                                                  reinterpret_cast<void**>(&audio_client_))))
+            return false;
+        return init_client(AUDCLNT_STREAMFLAGS_LOOPBACK);
     }
 
     bool open_process(const std::string& id) {

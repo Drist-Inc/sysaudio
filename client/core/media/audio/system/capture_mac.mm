@@ -12,6 +12,7 @@
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
+#include "media/audio/devices/selection.hpp"
 #include "media/media_config.hpp"
 #include "utils/log.hpp"
 
@@ -29,6 +30,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -180,6 +182,43 @@ namespace {
             return {};
         objects.resize(size / sizeof(AudioObjectID));
         return objects;
+    }
+
+    NSString* echo_output_uid(const std::string& id) {
+        AudioObjectID chosen = kAudioObjectUnknown;
+        if (id == driscord::media::kDefaultAudioDeviceId) {
+            chosen = property<AudioObjectID>(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice)
+                         .value_or(kAudioObjectUnknown);
+        } else {
+            const auto address = global(kAudioHardwarePropertyDevices);
+            UInt32 size = 0;
+            if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &address, 0, nullptr, &size) != noErr)
+                return nil;
+            std::vector<AudioObjectID> devices(size / sizeof(AudioObjectID));
+            if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, nullptr, &size, devices.data()) !=
+                noErr)
+                return nil;
+            std::unordered_map<std::string, size_t> ordinals;
+            for (const auto device : devices) {
+                const AudioObjectPropertyAddress streams{kAudioDevicePropertyStreams,
+                                                         kAudioObjectPropertyScopeOutput,
+                                                         kAudioObjectPropertyElementMain};
+                UInt32 bytes = 0;
+                if (AudioObjectGetPropertyDataSize(device, &streams, 0, nullptr, &bytes) != noErr || bytes == 0)
+                    continue;
+                const auto label = property<CFStringRef>(device, kAudioObjectPropertyName);
+                if (!label || !*label)
+                    continue;
+                const std::string name = utf8((__bridge NSString*) *label);
+                CFRelease(*label);
+                if (id == driscord::media::detail::make_audio_device_id({}, name, ordinals[name]++)) {
+                    chosen = device;
+                    break;
+                }
+            }
+        }
+        const auto uid = property<CFStringRef>(chosen, kAudioDevicePropertyDeviceUID);
+        return uid && *uid ? [(NSString*) *uid autorelease] : nil;
     }
 
     std::string process_bundle(AudioObjectID object) {
@@ -561,12 +600,15 @@ namespace {
 
     class ProcessTap final {
     public:
-        ProcessTap(AppSource source, SystemAudioCapture::AudioCallback callback);
+        ProcessTap(AppSource source,
+                   SystemAudioCapture::AudioCallback callback,
+                   std::optional<std::string> output = {});
         ~ProcessTap();
         ProcessTap(const ProcessTap&) = delete;
         ProcessTap& operator=(const ProcessTap&) = delete;
 
         static std::shared_ptr<ProcessTap> start(AppSource source, SystemAudioCapture::AudioCallback callback);
+        static std::shared_ptr<ProcessTap> start_output(std::string id, SystemAudioCapture::AudioCallback callback);
 
     private:
         enum class State
@@ -577,12 +619,14 @@ namespace {
         };
 
         bool create();
+        static std::shared_ptr<ProcessTap> start_tap(std::shared_ptr<ProcessTap> tap);
         void open();
         void refresh();
         void sync_rate();
-        std::array<std::pair<AudioObjectID, AudioObjectPropertySelector>, 3> listened() const;
+        std::array<std::pair<AudioObjectID, AudioObjectPropertySelector>, 4> listened() const;
 
         const AppSource source_;
+        const std::optional<std::string> output_;
         std::unique_ptr<TapReceiver> receiver_;
         dispatch_queue_t const queue_;
         dispatch_semaphore_t const opened_;
@@ -594,8 +638,11 @@ namespace {
         AudioObjectPropertyListenerBlock listener_ = nil;
     };
 
-    ProcessTap::ProcessTap(AppSource source, SystemAudioCapture::AudioCallback callback)
+    ProcessTap::ProcessTap(AppSource source,
+                           SystemAudioCapture::AudioCallback callback,
+                           std::optional<std::string> output)
         : source_(std::move(source))
+        , output_(std::move(output))
         , receiver_(std::make_unique<TapReceiver>(std::move(callback)))
         , queue_(dispatch_queue_create(
               "driscord.system-audio-tap",
@@ -633,6 +680,14 @@ namespace {
 
     std::shared_ptr<ProcessTap> ProcessTap::start(AppSource source, SystemAudioCapture::AudioCallback callback) {
         const auto tap = std::make_shared<ProcessTap>(std::move(source), std::move(callback));
+        return start_tap(tap);
+    }
+
+    std::shared_ptr<ProcessTap> ProcessTap::start_output(std::string id, SystemAudioCapture::AudioCallback callback) {
+        return start_tap(std::make_shared<ProcessTap>(AppSource{}, std::move(callback), std::move(id)));
+    }
+
+    std::shared_ptr<ProcessTap> ProcessTap::start_tap(std::shared_ptr<ProcessTap> tap) {
         if (!tap->create())
             return nullptr;
         dispatch_async(tap->queue_, ^{
@@ -665,20 +720,28 @@ namespace {
         return tap;
     }
 
-    std::array<std::pair<AudioObjectID, AudioObjectPropertySelector>, 3> ProcessTap::listened() const {
+    std::array<std::pair<AudioObjectID, AudioObjectPropertySelector>, 4> ProcessTap::listened() const {
         return {{
             {kAudioObjectSystemObject, kAudioHardwarePropertyProcessObjectList},
             {tap_, kAudioTapPropertyFormat},
             {aggregate_, kAudioDevicePropertyNominalSampleRate},
+            {kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice},
         }};
     }
 
     bool ProcessTap::create() {
-        NSArray<NSNumber*>* objects = tapped_objects(source_);
+        NSArray<NSNumber*>* objects = output_ ? @[] : tapped_objects(source_);
         if (objects.count == 0)
             LOG_INFO() << "system audio: the application plays nothing yet, so its share starts silent";
-        description_ = [[CATapDescription alloc] initStereoMixdownOfProcesses:objects];
-        description_.name = @"Driscord screen share";
+        if (output_) {
+            NSString* uid = echo_output_uid(*output_);
+            if (!uid)
+                return false;
+            description_ = [[CATapDescription alloc] initExcludingProcesses:@[] andDeviceUID:uid withStream:0];
+        } else {
+            description_ = [[CATapDescription alloc] initStereoMixdownOfProcesses:objects];
+        }
+        description_.name = output_ ? @"Driscord echo reference" : @"Driscord screen share";
         description_.privateTap = YES;
         description_.muteBehavior = CATapUnmuted;
         OSStatus status = kAudioHardwareUnsupportedOperationError;
@@ -724,6 +787,19 @@ namespace {
     void ProcessTap::refresh() {
         @autoreleasepool {
             sync_rate();
+            if (output_) {
+                NSString* uid = echo_output_uid(*output_);
+                if (uid && ![uid isEqualToString:description_.deviceUID]) {
+                    description_.deviceUID = uid;
+                    const auto address = global(kAudioTapPropertyDescription);
+                    CATapDescription* description = description_;
+                    if (const OSStatus status =
+                            AudioObjectSetPropertyData(tap_, &address, 0, nullptr, sizeof(description), &description);
+                        status != noErr)
+                        LOG_WARNING() << "echo reference: cannot follow the output device: " << status;
+                }
+                return;
+            }
             NSArray<NSNumber*>* objects = tapped_objects(source_);
             if ([[NSSet setWithArray:objects] isEqualToSet:[NSSet setWithArray:description_.processes]])
                 return;
@@ -790,6 +866,13 @@ namespace {
                     return start_application(application_source(id), std::move(cb));
                 case AudioCaptureScope::Device:
                     LOG_INFO() << "system audio: macOS captures applications, not an output device";
+                    return false;
+                case AudioCaptureScope::EchoReference:
+                    if (@available(macOS 14.2, *)) {
+                        tap_ = ProcessTap::start_output(id, std::move(cb));
+                        return tap_ != nullptr;
+                    }
+                    LOG_WARNING() << "system echo reference needs macOS 14.2 or later";
                     return false;
             }
             LOG_ERROR() << "system audio: unknown capture scope " << static_cast<int>(scope);

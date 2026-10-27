@@ -3,6 +3,7 @@
 
 #ifdef __linux__
 
+#include "media/audio/devices/selection.hpp"
 #include "media/audio/format.hpp"
 #include "media/audio/system/mixer.hpp"
 
@@ -176,7 +177,8 @@ namespace {
                 return false;
             }
             running_ = true;
-            mix_thread_ = std::thread([this] { mix_loop(); });
+            if (scope_ != AudioCaptureScope::EchoReference)
+                mix_thread_ = std::thread([this] { mix_loop(); });
             return true;
         }
 
@@ -198,6 +200,7 @@ namespace {
             uint32_t sink_input = PA_INVALID_INDEX;
             uint32_t sink = PA_INVALID_INDEX;
             pa_stream* stream = nullptr;
+            SystemAudioFramer framer;
         };
 
         bool select(AudioCaptureScope scope, const std::string& id) {
@@ -209,6 +212,8 @@ namespace {
             switch (scope) {
                 case AudioCaptureScope::Everything:
                     return true;
+                case AudioCaptureScope::EchoReference:
+                    return !id.empty();
                 case AudioCaptureScope::Process:
                     return select_process(id);
                 case AudioCaptureScope::Application:
@@ -245,6 +250,8 @@ namespace {
                     return application_key(info.proplist) == target_;
                 case AudioCaptureScope::Device:
                     return info.sink == sink_index_;
+                case AudioCaptureScope::EchoReference:
+                    return false;
             }
             LOG_ERROR() << "system audio: unknown capture scope " << static_cast<int>(scope_);
             return false;
@@ -276,11 +283,18 @@ namespace {
             }
 
             pa_threaded_mainloop_lock(loop_);
-            const bool ready = wait_until_ready() && (scope_ != AudioCaptureScope::Device || resolve_sink_blocking());
+            bool ready = wait_until_ready() && (scope_ != AudioCaptureScope::Device || resolve_sink_blocking());
+            if (ready && scope_ == AudioCaptureScope::EchoReference) {
+                ready = resolve_echo_output();
+            }
             if (ready) {
                 pa_context_set_subscribe_callback(context_, &on_subscription, this);
-                unref(pa_context_subscribe(context_, PA_SUBSCRIPTION_MASK_SINK_INPUT, nullptr, nullptr));
-                scan_inputs();
+                if (scope_ == AudioCaptureScope::EchoReference) {
+                    unref(pa_context_subscribe(context_, PA_SUBSCRIPTION_MASK_SERVER, nullptr, nullptr));
+                } else {
+                    unref(pa_context_subscribe(context_, PA_SUBSCRIPTION_MASK_SINK_INPUT, nullptr, nullptr));
+                    scan_inputs();
+                }
             }
             pa_threaded_mainloop_unlock(loop_);
             return ready;
@@ -351,6 +365,71 @@ namespace {
             return true;
         }
 
+        bool resolve_echo_output() {
+            output_ordinals_.clear();
+            if (target_ == driscord::media::kDefaultAudioDeviceId) {
+                if (!wait_for(pa_context_get_server_info(context_, &on_echo_server, this)))
+                    return false;
+                if (default_sink_.empty() ||
+                    !wait_for(pa_context_get_sink_info_by_name(context_, default_sink_.c_str(), &on_echo_sink, this)))
+                    return false;
+            } else if (!wait_for(pa_context_get_sink_info_list(context_, &on_echo_sink, this))) {
+                return false;
+            }
+            return !inputs_.empty();
+        }
+
+        static void on_echo_server(pa_context* context, const pa_server_info* info, void* data) {
+            auto* self = static_cast<SystemAudioCaptureLinux*>(data);
+            if (info && info->default_sink_name) {
+                self->default_sink_ = info->default_sink_name;
+                if (self->running_)
+                    unref(pa_context_get_sink_info_by_name(context, info->default_sink_name, &on_echo_sink, self));
+            }
+            pa_threaded_mainloop_signal(self->loop_, 0);
+        }
+
+        static void on_echo_sink(pa_context*, const pa_sink_info* info, int eol, void* data) {
+            auto* self = static_cast<SystemAudioCaptureLinux*>(data);
+            if (eol == 0 && info && info->monitor_source_name) {
+                const std::string name = info->description ? info->description : "Unnamed audio device";
+                const auto ordinal = self->output_ordinals_[name]++;
+                if (self->target_ == driscord::media::kDefaultAudioDeviceId ||
+                    self->target_ == driscord::media::detail::make_audio_device_id({}, name, ordinal))
+                    self->open_echo_stream(*info);
+            }
+            pa_threaded_mainloop_signal(self->loop_, 0);
+        }
+
+        void open_echo_stream(const pa_sink_info& sink) {
+            if (sink_index_ == sink.index && !inputs_.empty())
+                return;
+            for (auto& [_, input] : inputs_) close_stream(*input);
+            inputs_.clear();
+            sink_index_ = sink.index;
+            const auto spec = make_capture_spec(static_cast<uint32_t>(-1));
+            pa_stream* stream = pa_stream_new(context_, "echo_reference", &spec.sample, nullptr);
+            if (!stream)
+                return;
+            auto input = std::make_unique<InputStream>(InputStream{.owner = this,
+                                                                   .sink_input = PA_INVALID_INDEX,
+                                                                   .sink = sink.index,
+                                                                   .stream = stream,
+                                                                   .framer = {}});
+            pa_stream_set_read_callback(stream, &on_read, input.get());
+            if (pa_stream_connect_record(
+                    stream,
+                    sink.monitor_source_name,
+                    &spec.buffer,
+                    static_cast<pa_stream_flags_t>(PA_STREAM_DONT_MOVE | PA_STREAM_ADJUST_LATENCY)) < 0) {
+                close_stream(*input);
+                return;
+            }
+            if (callback_)
+                callback_({});
+            inputs_.emplace(PA_INVALID_INDEX, std::move(input));
+        }
+
         void scan_inputs() { unref(pa_context_get_sink_input_info_list(context_, &on_sink_input, this)); }
 
         void consider(const pa_sink_input_info& info) {
@@ -380,7 +459,7 @@ namespace {
                 return;
             }
             auto input = std::make_unique<InputStream>(
-                InputStream{.owner = this, .sink_input = sink_input, .sink = sink, .stream = stream});
+                InputStream{.owner = this, .sink_input = sink_input, .sink = sink, .stream = stream, .framer = {}});
             pa_stream_set_monitor_stream(stream, sink_input);
             pa_stream_set_read_callback(stream, &on_read, input.get());
             if (pa_stream_connect_record(
@@ -443,6 +522,11 @@ namespace {
             auto* self = static_cast<SystemAudioCaptureLinux*>(data);
             const auto facility = event & PA_SUBSCRIPTION_EVENT_FACILITY_MASK;
             const auto type = event & PA_SUBSCRIPTION_EVENT_TYPE_MASK;
+            if (self->scope_ == AudioCaptureScope::EchoReference) {
+                if (facility == PA_SUBSCRIPTION_EVENT_SERVER && self->target_ == driscord::media::kDefaultAudioDeviceId)
+                    unref(pa_context_get_server_info(context, &on_echo_server, self));
+                return;
+            }
             if (facility != PA_SUBSCRIPTION_EVENT_SINK_INPUT) {
                 return;
             }
@@ -461,7 +545,15 @@ namespace {
                 if (pa_stream_peek(stream, &samples, &bytes) < 0 || bytes == 0) {
                     return;
                 }
-                if (samples) {
+                if (input->owner->scope_ == AudioCaptureScope::EchoReference) {
+                    if (samples)
+                        input->framer.push(static_cast<const float*>(samples),
+                                           bytes / kFrameBytes,
+                                           kSystemAudioChannels,
+                                           input->owner->callback_);
+                    else
+                        input->framer.push_silence(bytes / kFrameBytes, input->owner->callback_);
+                } else if (samples) {
                     input->owner->mixer_.push(input->sink_input,
                                               static_cast<const float*>(samples),
                                               bytes / kFrameBytes);
@@ -483,6 +575,8 @@ namespace {
         pa_context* context_ = nullptr;
         uint32_t sink_index_ = PA_INVALID_INDEX;
         std::unordered_map<uint32_t, std::unique_ptr<InputStream>> inputs_;
+        std::unordered_map<std::string, size_t> output_ordinals_;
+        std::string default_sink_;
     };
 
     bool pa_iterate_until(pa_mainloop* ml, std::chrono::steady_clock::time_point deadline) {
