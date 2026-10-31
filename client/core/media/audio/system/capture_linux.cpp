@@ -6,6 +6,7 @@
 #include "media/audio/devices/selection.hpp"
 #include "media/audio/format.hpp"
 #include "media/audio/system/mixer.hpp"
+#include "utils/metrics.hpp"
 
 #include <algorithm>
 #include <array>
@@ -28,6 +29,8 @@
 #include "log.hpp"
 
 namespace {
+    using Clock = driscord::utils::MetricsClock;
+
     constexpr size_t kFrameBytes = driscord::media::kSystemAudioChannels * sizeof(float);
     constexpr size_t kPrebufferFrames = driscord::media::kSystemPrebufferFrames;
     constexpr size_t kMaxBufferedFrames = driscord::media::kSystemMaxBufferedFrames;
@@ -488,7 +491,7 @@ namespace {
 
         void mix_loop() {
             std::array<int16_t, SystemAudioFramer::kSamplesPerFrame> frame{};
-            auto next = std::chrono::steady_clock::now();
+            auto next = Clock::now();
             while (running_) {
                 next += kFrameDuration;
                 std::this_thread::sleep_until(next);
@@ -579,9 +582,8 @@ namespace {
         std::string default_sink_;
     };
 
-    bool pa_iterate_until(pa_mainloop* ml, std::chrono::steady_clock::time_point deadline) {
-        const auto left =
-            std::chrono::duration_cast<std::chrono::microseconds>(deadline - std::chrono::steady_clock::now());
+    bool pa_iterate_until(pa_mainloop* ml, Clock::time_point deadline) {
+        const auto left = std::chrono::duration_cast<std::chrono::microseconds>(deadline - Clock::now());
         if (left.count() <= 0) {
             return false;
         }
@@ -589,7 +591,7 @@ namespace {
                pa_mainloop_dispatch(ml) >= 0;
     }
 
-    bool pa_finish(pa_mainloop* ml, pa_operation* issued, std::chrono::steady_clock::time_point deadline) {
+    bool pa_finish(pa_mainloop* ml, pa_operation* issued, Clock::time_point deadline) {
         PaOperationPtr op{issued};
         if (!op) {
             LOG_ERROR() << "PA operation could not be issued";
@@ -607,7 +609,7 @@ namespace {
 
     template<typename... Issue>
     bool pa_enumerate(const char* ctx_name, const Issue&... issue) {
-        const auto deadline = std::chrono::steady_clock::now() + kPaEnumerateTimeout;
+        const auto deadline = Clock::now() + kPaEnumerateTimeout;
         PaMainloopPtr ml{pa_mainloop_new()};
         if (!ml) {
             LOG_ERROR() << "pa_mainloop_new failed";

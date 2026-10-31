@@ -107,9 +107,6 @@ public:
     LoopbackActivationHandler()
         : event_(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {}
     ~LoopbackActivationHandler() {
-        if (activated_) {
-            activated_->Release();
-        }
         if (event_) {
             CloseHandle(event_);
         }
@@ -135,7 +132,7 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation* op) override {
-        op->GetActivateResult(&activate_hr_, &activated_);
+        op->GetActivateResult(&activate_hr_, activated_.GetAddressOf());
         SetEvent(event_);
         return S_OK;
     }
@@ -145,13 +142,13 @@ public:
         return WaitForSingleObject(event_, ms) == WAIT_OBJECT_0;
     }
     HRESULT result() const { return activate_hr_; }
-    IUnknown* interface_ptr() const { return activated_; }
+    IUnknown* interface_ptr() const { return activated_.Get(); }
 
 private:
     ULONG ref_count_ = 1;
     HANDLE event_ = nullptr;
     HRESULT activate_hr_ = E_FAIL;
-    IUnknown* activated_ = nullptr;
+    ComPtr<IUnknown> activated_;
 };
 
 class SystemAudioCaptureWin : public SystemAudioCapture {
@@ -237,7 +234,7 @@ private:
         if (FAILED(hr) || FAILED(device->Activate(__uuidof(IAudioClient),
                                                   CLSCTX_ALL,
                                                   nullptr,
-                                                  reinterpret_cast<void**>(&audio_client_))))
+                                                  reinterpret_cast<void**>(audio_client_.GetAddressOf()))))
             return false;
         return init_client(AUDCLNT_STREAMFLAGS_LOOPBACK);
     }
@@ -263,8 +260,8 @@ private:
     }
 
     bool start_client() {
-        HRESULT hr =
-            audio_client_->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&capture_client_));
+        HRESULT hr = audio_client_->GetService(__uuidof(IAudioCaptureClient),
+                                               reinterpret_cast<void**>(capture_client_.GetAddressOf()));
         if (FAILED(hr)) {
             LOG_ERROR() << "GetService(IAudioCaptureClient) failed: " << std::hex << hr;
             return false;
@@ -288,45 +285,35 @@ private:
         pv.blob.cbSize = sizeof(params);
         pv.blob.pBlobData = reinterpret_cast<BYTE*>(&params);
 
-        auto* handler = new LoopbackActivationHandler();
-        IActivateAudioInterfaceAsyncOperation* op = nullptr;
+        ComPtr<LoopbackActivationHandler> handler;
+        handler.Attach(new LoopbackActivationHandler());
+        ComPtr<IActivateAudioInterfaceAsyncOperation> op;
 
         HRESULT hr = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
                                                  __uuidof(IAudioClient),
                                                  &pv,
-                                                 handler,
-                                                 &op);
+                                                 handler.Get(),
+                                                 op.GetAddressOf());
 
         if (FAILED(hr)) {
             LOG_INFO() << "ActivateAudioInterfaceAsync unavailable: " << std::hex << hr;
-            handler->Release();
             return false;
         }
 
         if (!handler->wait()) {
             LOG_ERROR() << "process loopback activation timed out";
-            handler->Release();
-            if (op) {
-                op->Release();
-            }
             return false;
         }
 
         if (FAILED(handler->result())) {
             LOG_INFO() << "process loopback activation failed: " << std::hex << handler->result();
-            handler->Release();
-            if (op) {
-                op->Release();
-            }
             return false;
         }
 
         IUnknown* iface = handler->interface_ptr();
-        hr = iface->QueryInterface(__uuidof(IAudioClient), reinterpret_cast<void**>(&audio_client_));
-        handler->Release();
-        if (op) {
-            op->Release();
-        }
+        hr = iface
+                 ? iface->QueryInterface(__uuidof(IAudioClient), reinterpret_cast<void**>(audio_client_.GetAddressOf()))
+                 : E_NOINTERFACE;
 
         if (FAILED(hr) || !audio_client_) {
             return false;
@@ -354,8 +341,7 @@ private:
                                                nullptr);
         if (FAILED(hr)) {
             LOG_ERROR() << "IAudioClient::Initialize failed: " << std::hex << hr;
-            audio_client_->Release();
-            audio_client_ = nullptr;
+            audio_client_.Reset();
             return false;
         }
         return true;
@@ -374,12 +360,10 @@ private:
             audio_client_->Stop();
         }
         if (capture_client_) {
-            capture_client_->Release();
-            capture_client_ = nullptr;
+            capture_client_.Reset();
         }
         if (audio_client_) {
-            audio_client_->Release();
-            audio_client_ = nullptr;
+            audio_client_.Reset();
         }
     }
 
@@ -428,8 +412,8 @@ private:
     std::atomic<bool> running_{false};
     bool own_audio_excluded_ = false;
     bool co_initialized_ = false;
-    IAudioClient* audio_client_ = nullptr;
-    IAudioCaptureClient* capture_client_ = nullptr;
+    ComPtr<IAudioClient> audio_client_;
+    ComPtr<IAudioCaptureClient> capture_client_;
     std::thread thread_;
     SystemAudioFramer framer_;
 };

@@ -5,7 +5,7 @@
 #include <tlhelp32.h>
 // clang-format on
 
-#include "media/video/gpu/d3d11_device_win.hpp"
+#include "media/video/gpu/windows/d3d11_device.hpp"
 
 #include <algorithm>
 #include <cstddef>
