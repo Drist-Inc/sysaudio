@@ -29,7 +29,7 @@
 #include "log.hpp"
 
 namespace {
-    using Clock = driscord::utils::MetricsClock;
+    using Clock = utils::MetricsClock;
 
     constexpr size_t kFrameBytes = driscord::media::kSystemAudioChannels * sizeof(float);
     constexpr size_t kPrebufferFrames = driscord::media::kSystemPrebufferFrames;
