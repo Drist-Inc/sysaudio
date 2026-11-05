@@ -607,6 +607,25 @@ namespace {
         return true;
     }
 
+    PulseServerState pa_connect_until(pa_mainloop* ml, pa_context* ctx, Clock::time_point deadline) {
+        if (pa_context_connect(ctx, nullptr, PA_CONTEXT_NOFLAGS, nullptr) < 0) {
+            return PulseServerState::Absent;
+        }
+
+        for (;;) {
+            const pa_context_state_t state = pa_context_get_state(ctx);
+            if (state == PA_CONTEXT_READY) {
+                return PulseServerState::Ready;
+            }
+            if (!PA_CONTEXT_IS_GOOD(state)) {
+                return PulseServerState::Absent;
+            }
+            if (!pa_iterate_until(ml, deadline)) {
+                return Clock::now() < deadline ? PulseServerState::Absent : PulseServerState::Stalled;
+            }
+        }
+    }
+
     template<typename... Issue>
     bool pa_enumerate(const char* ctx_name, const Issue&... issue) {
         const auto deadline = Clock::now() + kPaEnumerateTimeout;
@@ -622,29 +641,38 @@ namespace {
             return false;
         }
 
-        if (pa_context_connect(ctx.get(), nullptr, PA_CONTEXT_NOFLAGS, nullptr) < 0) {
-            LOG_ERROR() << "pa_context_connect failed: " << pa_strerror(pa_context_errno(ctx.get()));
-            return false;
-        }
-
-        while (true) {
-            pa_context_state_t state = pa_context_get_state(ctx.get());
-            if (state == PA_CONTEXT_READY) {
-                break;
-            }
-            if (!PA_CONTEXT_IS_GOOD(state)) {
-                LOG_ERROR() << "pa_context bad state: " << pa_strerror(pa_context_errno(ctx.get()));
+        const PulseServerState server = pa_connect_until(ml.get(), ctx.get(), deadline);
+        switch (server) {
+            case PulseServerState::Ready:
+                return (pa_finish(ml.get(), issue(ctx.get()), deadline) && ...);
+            case PulseServerState::Absent:
+                LOG_ERROR() << "PulseAudio connection failed: " << pa_strerror(pa_context_errno(ctx.get()));
                 return false;
-            }
-            if (!pa_iterate_until(ml.get(), deadline)) {
+            case PulseServerState::Stalled:
                 LOG_WARNING() << "PulseAudio did not answer in time; no audio targets listed";
                 return false;
-            }
         }
-
-        return (pa_finish(ml.get(), issue(ctx.get()), deadline) && ...);
+        LOG_ERROR() << "Unknown PulseAudio server state " << static_cast<int>(server);
+        return false;
     }
 } // namespace
+
+PulseServerState probe_pulse_server(std::chrono::milliseconds timeout) {
+    const auto deadline = Clock::now() + timeout;
+    PaMainloopPtr ml{pa_mainloop_new()};
+    if (!ml) {
+        LOG_ERROR() << "pa_mainloop_new failed";
+        return PulseServerState::Absent;
+    }
+
+    PaContextPtr ctx{pa_context_new(pa_mainloop_get_api(ml.get()), "driscord_server_probe")};
+    if (!ctx) {
+        LOG_ERROR() << "pa_context_new failed";
+        return PulseServerState::Absent;
+    }
+
+    return pa_connect_until(ml.get(), ctx.get(), deadline);
+}
 
 std::unique_ptr<SystemAudioCapture> SystemAudioCapture::create() { return std::make_unique<SystemAudioCaptureLinux>(); }
 

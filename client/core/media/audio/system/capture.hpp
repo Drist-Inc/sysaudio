@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -41,6 +42,17 @@ public:
     [[nodiscard]] virtual bool own_audio_excluded() const = 0;
     virtual void stop() = 0;
 };
+
+#if defined(__linux__) && !defined(__ANDROID__)
+enum class PulseServerState
+{
+    Ready,
+    Absent,
+    Stalled,
+};
+
+PulseServerState probe_pulse_server(std::chrono::milliseconds timeout);
+#endif
 
 class SystemAudioFramer final {
 public:
