@@ -52,6 +52,7 @@ enum class PulseServerState
 };
 
 PulseServerState probe_pulse_server(std::chrono::milliseconds timeout);
+[[nodiscard]] bool pulse_playout_on_default_sink();
 #endif
 
 class SystemAudioFramer final {

@@ -627,8 +627,8 @@ namespace {
     }
 
     template<typename... Issue>
-    bool pa_enumerate(const char* ctx_name, const Issue&... issue) {
-        const auto deadline = Clock::now() + kPaEnumerateTimeout;
+    bool pa_enumerate(const char* ctx_name, std::chrono::milliseconds timeout, const Issue&... issue) {
+        const auto deadline = Clock::now() + timeout;
         PaMainloopPtr ml{pa_mainloop_new()};
         if (!ml) {
             LOG_ERROR() << "pa_mainloop_new failed";
@@ -674,6 +674,39 @@ PulseServerState probe_pulse_server(std::chrono::milliseconds timeout) {
     return pa_connect_until(ml.get(), ctx.get(), deadline);
 }
 
+bool pulse_playout_on_default_sink() {
+    struct Route {
+        uint32_t sink = PA_INVALID_INDEX;
+        unsigned matched = 0;
+        bool resolved = false;
+        bool complete = false;
+    } route;
+    const auto sink = [](pa_context*, const pa_sink_info* info, int end, void* data) {
+        auto& current = *static_cast<Route*>(data);
+        if (end > 0)
+            current.resolved = true;
+        if (info && info->state == PA_SINK_RUNNING)
+            current.sink = info->index;
+    };
+    const auto input = [](pa_context*, const pa_sink_input_info* info, int end, void* data) {
+        auto& current = *static_cast<Route*>(data);
+        if (end > 0)
+            current.complete = true;
+        if (info && own_stream(info->proplist) && info->name && std::string_view(info->name) == "playStream") {
+            ++current.matched;
+            if (info->sink != current.sink || info->corked)
+                current.sink = PA_INVALID_INDEX;
+        }
+    };
+    // This is only an opportunity to reuse playout. Fall back to normal selection on any uncertainty.
+    return pa_enumerate(
+               "driscord_playout_probe",
+               std::chrono::milliseconds(50),
+               [&](pa_context* ctx) { return pa_context_get_sink_info_by_name(ctx, "@DEFAULT_SINK@", sink, &route); },
+               [&](pa_context* ctx) { return pa_context_get_sink_input_info_list(ctx, input, &route); }) &&
+           route.resolved && route.complete && route.matched == 1 && route.sink != PA_INVALID_INDEX;
+}
+
 std::unique_ptr<SystemAudioCapture> SystemAudioCapture::create() { return std::make_unique<SystemAudioCaptureLinux>(); }
 
 std::vector<AudioCaptureTarget> SystemAudioCapture::list_targets() {
@@ -710,6 +743,7 @@ std::vector<AudioCaptureTarget> SystemAudioCapture::list_targets() {
 
     pa_enumerate(
         "driscord_target_lister",
+        kPaEnumerateTimeout,
         [&](pa_context* ctx) { return pa_context_get_sink_input_info_list(ctx, on_input, &targets); },
         [&](pa_context* ctx) { return pa_context_get_sink_info_list(ctx, on_sink, &targets); });
 
