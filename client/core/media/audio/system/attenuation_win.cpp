@@ -8,28 +8,13 @@
 #include <wrl/client.h>
 // clang-format on
 
+#include "media/audio/system/com_scope_win.hpp"
+
 #include <vector>
 
 namespace driscord::media {
     namespace {
         using Microsoft::WRL::ComPtr;
-
-        class ComScope final {
-        public:
-            ComScope()
-                : result_(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) {}
-            ~ComScope() {
-                if (SUCCEEDED(result_)) {
-                    CoUninitialize();
-                }
-            }
-
-            ComScope(const ComScope&) = delete;
-            ComScope& operator=(const ComScope&) = delete;
-
-        private:
-            HRESULT result_;
-        };
 
         std::vector<ComPtr<IAudioSessionManager2>> session_managers(EDataFlow flow) {
             std::vector<ComPtr<IAudioSessionManager2>> managers;
@@ -60,7 +45,7 @@ namespace driscord::media {
     } // namespace
 
     void opt_out_of_system_ducking() {
-        const ComScope com;
+        const detail::ComScope com;
         for (const auto& manager : session_managers(eAll)) {
             ComPtr<IAudioSessionControl> control;
             ComPtr<IAudioSessionControl2> session;

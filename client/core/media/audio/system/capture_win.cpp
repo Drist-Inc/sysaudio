@@ -19,6 +19,7 @@
 
 #include "media/audio/devices/selection.hpp"
 #include "media/audio/format.hpp"
+#include "media/audio/system/com_scope_win.hpp"
 #include "media/audio/system/process_win.hpp"
 #include "rtc_base/string_utils.h"
 
@@ -34,22 +35,7 @@ using driscord::media::kSystemAudioChannels;
 using Microsoft::WRL::ComPtr;
 
 namespace {
-    class ComScope final {
-    public:
-        ComScope()
-            : result_(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) {}
-        ~ComScope() {
-            if (SUCCEEDED(result_)) {
-                CoUninitialize();
-            }
-        }
-
-        ComScope(const ComScope&) = delete;
-        ComScope& operator=(const ComScope&) = delete;
-
-    private:
-        HRESULT result_;
-    };
+    using driscord::media::detail::ComScope;
 
     bool tree_holds_driscord(uint32_t pid) {
         const uint32_t self = GetCurrentProcessId();
