@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <sysaudio/capture.hpp>
 #include <sysaudio/mixer.hpp>
@@ -39,6 +40,11 @@ static void test_float_to_s16() {
     float_to_s16(limits, std::span(pcm).first(6));
     assert(pcm[0] == 0 && pcm[1] == 0 && pcm[2] == 32767 && pcm[3] == -32768);
     assert(pcm[4] == 32767 && pcm[5] == -32768 && pcm[6] == 7);
+
+    const float short_input[] = {std::numeric_limits<float>::signaling_NaN(), -1.f};
+    int16_t longer[] = {7, 7, 7};
+    float_to_s16(short_input, longer);
+    assert(longer[0] == 0 && longer[1] == -32768 && longer[2] == 7);
 
     const float* channels[] = {limits, limits + 1};
     int16_t partial[] = {7, 7, 7};
