@@ -14,14 +14,13 @@ namespace sysaudio {
         if (std::isnan(value))
             return 0;
 
-        // Add the signed half step in double so the float just below 0.5 still truncates to zero.
+        // Add the signed half step in double so the float just below 0.5 still
+        // truncates to zero.
         const double scaled = std::clamp(value * 32768.f, -32768.f, 32767.f);
         return static_cast<int16_t>(scaled + std::copysign(0.5f, value));
     }
 
-    inline void float_to_s16(std::span<const float> in, std::span<int16_t> out) {
-        for (size_t i = 0; i < std::min(in.size(), out.size()); ++i) out[i] = to_s16(in[i]);
-    }
+    void float_to_s16(std::span<const float> in, std::span<int16_t> out);
 
     inline void
     float_to_s16(std::span<const float* const> channels, size_t stride, size_t first, std::span<int16_t> out) {

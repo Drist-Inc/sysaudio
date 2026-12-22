@@ -2,10 +2,13 @@
 #undef NDEBUG
 #endif
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <random>
 #include <span>
 #include <sysaudio/capture.hpp>
 #include <sysaudio/mixer.hpp>
@@ -41,6 +44,13 @@ static void test_float_to_s16() {
     assert(pcm[0] == 0 && pcm[1] == 0 && pcm[2] == 32767 && pcm[3] == -32768);
     assert(pcm[4] == 32767 && pcm[5] == -32768 && pcm[6] == 7);
 
+    std::array<float, 32> vector_limits;
+    vector_limits.fill(0.25f);
+    std::ranges::copy(limits, vector_limits.begin());
+    std::array<int16_t, 32> vector_pcm{};
+    float_to_s16(vector_limits, vector_pcm);
+    for (size_t i = 0; i < vector_limits.size(); ++i) assert(vector_pcm[i] == to_s16(vector_limits[i]));
+
     const float short_input[] = {std::numeric_limits<float>::signaling_NaN(), -1.f};
     int16_t longer[] = {7, 7, 7};
     float_to_s16(short_input, longer);
@@ -52,8 +62,33 @@ static void test_float_to_s16() {
     assert(partial[0] == 32767 && partial[1] == -32768 && partial[2] == 7);
 }
 
+static void test_float_to_s16_matches_scalar_for_all_vector_tails() {
+    std::mt19937 random{0x51a7};
+    std::array<float, 97> samples{};
+    for (auto& sample : samples) sample = std::bit_cast<float>(static_cast<uint32_t>(random()));
+    for (size_t count = 0; count <= samples.size(); ++count) {
+        std::array<int16_t, 100> output;
+        output.fill(1234);
+        float_to_s16(samples, std::span(output).first(count));
+        for (size_t i = 0; i < count; ++i) assert(output[i] == to_s16(samples[i]));
+        assert(output[count] == 1234);
+    }
+
+    std::array<int16_t, 100> unaligned;
+    unaligned.fill(1234);
+    float_to_s16(std::span(samples).subspan(1, 80), std::span(unaligned).subspan(1));
+    assert(unaligned[0] == 1234 && unaligned[81] == 1234);
+    for (size_t i = 0; i < 80; ++i) assert(unaligned[i + 1] == to_s16(samples[i + 1]));
+
+    unaligned.fill(1234);
+    float_to_s16(std::span(samples).first(80), unaligned);
+    assert(unaligned[80] == 1234);
+    for (size_t i = 0; i < 80; ++i) assert(unaligned[i] == to_s16(samples[i]));
+}
+
 int main() {
     test_float_to_s16();
+    test_float_to_s16_matches_scalar_for_all_vector_tails();
 
     SystemAudioFramer framer;
     int calls = 0;

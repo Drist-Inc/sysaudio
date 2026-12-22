@@ -22,6 +22,11 @@ ctest --test-dir build --output-on-failure
 cmake --install build --prefix "$PWD/install"
 ```
 
+On x86, the PCM converter selects an AVX2 implementation once at runtime and
+uses the scalar implementation on older CPUs. To build and test that fallback
+path explicitly, configure a second tree with `-DSYSAUDIO_ENABLE_AVX2=OFF`.
+Only the AVX2 source is compiled with AVX2 instructions.
+
 Use `find_package(sysaudio CONFIG REQUIRED)` with the install prefix on
 `CMAKE_PREFIX_PATH`, or use `add_subdirectory(sysaudio)`. Link `sysaudio::sysaudio`.
 Set `SYSAUDIO_ENABLE_CAPTURE=OFF` for the mixer and framer with an unavailable capture backend.
