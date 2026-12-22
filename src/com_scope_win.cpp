@@ -1,8 +1,8 @@
-#include "media/audio/system/com_scope_win.hpp"
+#include "sysaudio/com_scope_win.hpp"
 
 #ifdef _WIN32
 
-namespace driscord::media::detail {
+namespace sysaudio::detail {
 
     ComScope::ComScope()
         : result_(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) {}
@@ -13,6 +13,6 @@ namespace driscord::media::detail {
         }
     }
 
-} // namespace driscord::media::detail
+} // namespace sysaudio::detail
 
 #endif

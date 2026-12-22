@@ -1,5 +1,7 @@
-#include "media/audio/system/capture.hpp"
-#include "utils/log.hpp"
+#include "sysaudio/capture.hpp"
+
+using namespace sysaudio;
+#include "platform.hpp"
 
 namespace {
     class UnsupportedSystemAudioCapture final : public SystemAudioCapture {

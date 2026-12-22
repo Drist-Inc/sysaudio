@@ -1,0 +1,29 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sysaudio/capture.hpp>
+#include <unistd.h>
+
+int main() {
+    char dir[] = "/tmp/sysaudio-XXXXXX";
+    assert(mkdtemp(dir));
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/pulse", dir);
+    const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(fd >= 0 && bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    assert(listen(fd, 1) == 0);
+    assert(setenv("PULSE_SERVER", addr.sun_path, 1) == 0);
+    auto capture = sysaudio::SystemAudioCapture::create();
+    auto start = std::chrono::steady_clock::now();
+    assert(!capture->start(sysaudio::AudioCaptureScope::Everything, "", [](auto) {}));
+    assert(std::chrono::steady_clock::now() - start >= std::chrono::seconds(2));
+    close(fd);
+    unlink(addr.sun_path);
+    rmdir(dir);
+}

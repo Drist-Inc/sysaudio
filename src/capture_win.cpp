@@ -1,5 +1,6 @@
-#include "media/audio/system/capture.hpp"
-#include "media/media_config.hpp"
+#include "sysaudio/capture.hpp"
+
+using namespace sysaudio;
 
 #ifdef _WIN32
 
@@ -17,29 +18,26 @@
 #endif
 #include <audioclientactivationparams.h>
 
-#include "media/audio/devices/selection.hpp"
-#include "media/audio/format.hpp"
-#include "media/audio/system/com_scope_win.hpp"
-#include "media/audio/system/process_win.hpp"
-#include "rtc_base/string_utils.h"
+#include "sysaudio/com_scope_win.hpp"
+#include "sysaudio/process_win.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <thread>
 
-#include "log.hpp"
+#include "platform.hpp"
 
-using driscord::media::kSampleRateHz;
-using driscord::media::kSystemAudioChannels;
 using Microsoft::WRL::ComPtr;
+using sysaudio::kSampleRateHz;
+using sysaudio::kSystemAudioChannels;
 
 namespace {
-    using driscord::media::detail::ComScope;
+    using sysaudio::detail::ComScope;
 
-    bool tree_holds_driscord(uint32_t pid) {
+    bool tree_holds_sysaudio(uint32_t pid) {
         const uint32_t self = GetCurrentProcessId();
-        const auto ancestors = driscord::media::process_ancestors(self);
+        const auto ancestors = sysaudio::process_ancestors(self);
         return pid == self || std::ranges::find(ancestors, pid) != ancestors.end();
     }
 
@@ -123,8 +121,8 @@ public:
         return S_OK;
     }
 
-    bool wait(DWORD ms = std::chrono::duration_cast<std::chrono::milliseconds>(driscord::media::kSystemCaptureTimeout)
-                             .count()) {
+    bool
+    wait(DWORD ms = std::chrono::duration_cast<std::chrono::milliseconds>(sysaudio::kSystemCaptureTimeout).count()) {
         return WaitForSingleObject(event_, ms) == WAIT_OBJECT_0;
     }
     HRESULT result() const { return activate_hr_; }
@@ -142,6 +140,8 @@ public:
     ~SystemAudioCaptureWin() override { stop(); }
 
     bool start(AudioCaptureScope scope, const std::string& id, AudioCallback cb) override {
+        if (!cb)
+            return false;
         if (running_) {
             return true;
         }
@@ -208,10 +208,16 @@ private:
                                       IID_PPV_ARGS(enumerator.GetAddressOf()));
         if (FAILED(hr))
             return false;
-        if (id == driscord::media::kDefaultAudioDeviceId) {
+        if (id == sysaudio::kDefaultAudioDeviceId) {
             hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, device.GetAddressOf());
         } else if (std::string_view(id).starts_with("guid:")) {
-            const auto endpoint = webrtc::ToUtf16(id.substr(5));
+            const char* guid = id.c_str() + 5;
+            const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, guid, -1, nullptr, 0);
+            if (length <= 1 || id.find('\0') != std::string::npos)
+                return false;
+            std::wstring endpoint(length, L'\0');
+            if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, guid, -1, endpoint.data(), length))
+                return false;
             hr = enumerator->GetDevice(endpoint.c_str(), device.GetAddressOf());
         } else {
             LOG_WARNING() << "echo reference: cannot resolve output " << id;
@@ -232,9 +238,9 @@ private:
             LOG_WARNING() << "system audio: invalid process id '" << id << "'";
             return false;
         }
-        if (tree_holds_driscord(pid)) {
+        if (tree_holds_sysaudio(pid)) {
             own_audio_excluded_ = pid == GetCurrentProcessId();
-            LOG_INFO() << "system audio: process " << pid << " is Driscord or launched it, so its sound is not shared";
+            LOG_INFO() << "system audio: process " << pid << " is the host or launched it, so its sound is not shared";
             return false;
         }
         if (!activate_process_loopback(pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)) {
@@ -317,7 +323,7 @@ private:
         desired.nBlockAlign = desired.nChannels * desired.wBitsPerSample / 8;
         desired.nAvgBytesPerSec = desired.nSamplesPerSec * desired.nBlockAlign;
 
-        REFERENCE_TIME duration = driscord::media::kSystemCaptureBuffer100ns;
+        REFERENCE_TIME duration = sysaudio::kSystemCaptureBuffer100ns;
         HRESULT hr = audio_client_->Initialize(AUDCLNT_SHAREMODE_SHARED,
                                                extra_flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
                                                    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
@@ -334,6 +340,7 @@ private:
     }
 
     void release_com() {
+        framer_.reset();
         cleanup_client();
         if (co_initialized_) {
             CoUninitialize();
@@ -354,6 +361,7 @@ private:
     }
 
     void capture_loop() {
+        const ComScope com;
         while (running_) {
             UINT32 packet_length = 0;
             HRESULT hr = capture_client_->GetNextPacketSize(&packet_length);
@@ -361,7 +369,7 @@ private:
                 break;
             }
 
-            while (packet_length > 0) {
+            while (running_ && packet_length > 0) {
                 BYTE* data = nullptr;
                 UINT32 num_frames = 0;
                 DWORD flags = 0;
@@ -408,14 +416,14 @@ std::vector<AudioCaptureTarget> SystemAudioCapture::list_targets() {
     const ComScope com;
     std::vector<uint32_t> roots;
     for (const uint32_t process : audio_session_processes()) {
-        const uint32_t root = driscord::media::app_root_process(process);
-        if (std::ranges::find(roots, root) == roots.end() && !tree_holds_driscord(root)) {
+        const uint32_t root = sysaudio::app_root_process(process);
+        if (std::ranges::find(roots, root) == roots.end() && !tree_holds_sysaudio(root)) {
             roots.push_back(root);
         }
     }
     std::vector<AudioCaptureTarget> targets;
     for (const uint32_t root : roots) {
-        auto name = driscord::media::process_name(root);
+        auto name = sysaudio::process_name(root);
         targets.push_back({
             .scope = AudioCaptureScope::Process,
             .id = std::to_string(root),

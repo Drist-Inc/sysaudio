@@ -1,4 +1,4 @@
-#include "media/audio/system/attenuation.hpp"
+#include "sysaudio/attenuation.hpp"
 
 // clang-format off
 #include <windows.h>
@@ -8,11 +8,11 @@
 #include <wrl/client.h>
 // clang-format on
 
-#include "media/audio/system/com_scope_win.hpp"
+#include "sysaudio/com_scope_win.hpp"
 
 #include <vector>
 
-namespace driscord::media {
+namespace sysaudio {
     namespace {
         using Microsoft::WRL::ComPtr;
 
@@ -56,4 +56,4 @@ namespace driscord::media {
         }
     }
 
-} // namespace driscord::media
+} // namespace sysaudio

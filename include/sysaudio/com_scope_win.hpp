@@ -4,7 +4,7 @@
 
 #include <objbase.h>
 
-namespace driscord::media::detail {
+namespace sysaudio::detail {
 
     class ComScope final {
     public:
@@ -18,6 +18,6 @@ namespace driscord::media::detail {
         HRESULT result_;
     };
 
-} // namespace driscord::media::detail
+} // namespace sysaudio::detail
 
 #endif

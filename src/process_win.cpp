@@ -1,11 +1,9 @@
-#include "media/audio/system/process_win.hpp"
+#include "sysaudio/process_win.hpp"
 
 // clang-format off
 #include <windows.h>
 #include <tlhelp32.h>
 // clang-format on
-
-#include "media/video/gpu/windows/d3d11_device.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -16,8 +14,19 @@
 #include <span>
 #include <unordered_map>
 
-namespace driscord::media {
+namespace sysaudio {
     namespace {
+        std::string wide_to_utf8(const wchar_t* text) {
+            const int size = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+            if (size <= 1)
+                return {};
+            std::string result(size, '\0');
+            if (!WideCharToMultiByte(CP_UTF8, 0, text, -1, result.data(), size, nullptr, nullptr))
+                return {};
+            result.pop_back();
+            return result;
+        }
+
         struct HandleCloser {
             void operator()(HANDLE handle) const { CloseHandle(handle); }
         };
@@ -103,7 +112,7 @@ namespace driscord::media {
                 wchar_t* text = nullptr;
                 UINT chars = 0;
                 if (VerQueryValueW(data.data(), key.c_str(), reinterpret_cast<void**>(&text), &chars) && chars > 1) {
-                    if (auto description = detail::wide_to_utf8(text); !description.empty()) {
+                    if (auto description = wide_to_utf8(text); !description.empty()) {
                         return description;
                     }
                 }
@@ -168,7 +177,7 @@ namespace driscord::media {
         if (auto description = file_description(image); !description.empty()) {
             return description;
         }
-        return detail::wide_to_utf8(std::filesystem::path(image).stem().c_str());
+        return wide_to_utf8(std::filesystem::path(image).stem().c_str());
     }
 
-} // namespace driscord::media
+} // namespace sysaudio

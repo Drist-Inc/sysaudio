@@ -1,10 +1,11 @@
-#include "media/audio/system/capture.hpp"
+#include "sysaudio/capture.hpp"
+
+using namespace sysaudio;
 
 #ifdef __APPLE__
 
-#include "common_audio/resampler/include/push_resampler.h"
-
 #import <AppKit/AppKit.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <CoreAudio/AudioHardware.h>
 #import <CoreAudio/AudioHardwareTapping.h>
 #import <CoreAudio/CATapDescription.h>
@@ -12,9 +13,7 @@
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
-#include "media/audio/devices/selection.hpp"
-#include "media/media_config.hpp"
-#include "utils/log.hpp"
+#include "platform.hpp"
 
 #include <libproc.h>
 #include <unistd.h>
@@ -35,8 +34,8 @@
 #include <vector>
 
 namespace {
-    using driscord::media::kFramesPer10ms;
-    using driscord::media::kSampleRateHz;
+    using sysaudio::kFramesPer10ms;
+    using sysaudio::kSampleRateHz;
 
     std::string utf8(NSString* text) {
         const char* bytes = text.UTF8String;
@@ -50,7 +49,7 @@ namespace {
     }
 
     bool wait(dispatch_semaphore_t done) {
-        const auto timeout = std::chrono::nanoseconds(driscord::media::kSystemCaptureTimeout).count();
+        const auto timeout = std::chrono::nanoseconds(sysaudio::kSystemCaptureTimeout).count();
         return dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, timeout)) == 0;
     }
 
@@ -137,7 +136,7 @@ namespace {
             return std::nullopt;
         }
         if (pid == getpid()) {
-            LOG_INFO() << "system audio: the window is Driscord's, so its sound is not shared";
+            LOG_INFO() << "system audio: the window is the host's, so its sound is not shared";
             return std::nullopt;
         }
         NSRunningApplication* app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
@@ -186,7 +185,7 @@ namespace {
 
     NSString* echo_output_uid(const std::string& id) {
         AudioObjectID chosen = kAudioObjectUnknown;
-        if (id == driscord::media::kDefaultAudioDeviceId) {
+        if (id == sysaudio::kDefaultAudioDeviceId) {
             chosen = property<AudioObjectID>(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice)
                          .value_or(kAudioObjectUnknown);
         } else {
@@ -211,7 +210,7 @@ namespace {
                     continue;
                 const std::string name = utf8((__bridge NSString*) *label);
                 CFRelease(*label);
-                if (id == driscord::media::detail::make_audio_device_id({}, name, ordinals[name]++)) {
+                if (id == sysaudio::detail::device_id(name, ordinals[name]++)) {
                     chosen = device;
                     break;
                 }
@@ -292,11 +291,11 @@ namespace {
     }
 } // namespace
 
-@interface DRAudioStreamOutput : NSObject <SCStreamOutput>
+@interface SysAudioStreamOutput : NSObject <SCStreamOutput>
 - (instancetype)initWithCallback:(SystemAudioCapture::AudioCallback)callback;
 @end
 
-@implementation DRAudioStreamOutput {
+@implementation SysAudioStreamOutput {
     SystemAudioCapture::AudioCallback _callback;
     std::vector<uint8_t> _listStorage;
     SystemAudioFramer _framer;
@@ -390,7 +389,7 @@ namespace {
 
     class SckAudio final {
     public:
-        SckAudio(SCStream* stream, DRAudioStreamOutput* output, dispatch_queue_t queue);
+        SckAudio(SCStream* stream, SysAudioStreamOutput* output, dispatch_queue_t queue);
         ~SckAudio();
         SckAudio(const SckAudio&) = delete;
         SckAudio& operator=(const SckAudio&) = delete;
@@ -401,11 +400,11 @@ namespace {
         bool run();
 
         SCStream* const stream_;
-        DRAudioStreamOutput* const output_;
+        SysAudioStreamOutput* const output_;
         dispatch_queue_t const queue_;
     };
 
-    SckAudio::SckAudio(SCStream* stream, DRAudioStreamOutput* output, dispatch_queue_t queue)
+    SckAudio::SckAudio(SCStream* stream, SysAudioStreamOutput* output, dispatch_queue_t queue)
         : stream_(stream)
         , output_(output)
         , queue_(queue) {}
@@ -458,15 +457,15 @@ namespace {
         config.capturesAudio = YES;
         config.excludesCurrentProcessAudio = YES;
         config.sampleRate = kSampleRateHz;
-        config.channelCount = static_cast<NSInteger>(driscord::media::kSystemAudioChannels);
+        config.channelCount = static_cast<NSInteger>(sysaudio::kSystemAudioChannels);
         config.width = 2;
         config.height = 2;
         config.minimumFrameInterval = CMTimeMake(1, 1);
         auto capture = std::make_unique<SckAudio>(
             [[SCStream alloc] initWithFilter:filter configuration:config delegate:nil],
-            [[DRAudioStreamOutput alloc] initWithCallback:std::move(callback)],
+            [[SysAudioStreamOutput alloc] initWithCallback:std::move(callback)],
             dispatch_queue_create(
-                "driscord.system-audio",
+                "sysaudio.system-audio",
                 dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)));
         [filter release];
         [config release];
@@ -503,6 +502,10 @@ namespace {
     public:
         explicit TapReceiver(SystemAudioCapture::AudioCallback callback);
 
+        ~TapReceiver() {
+            if (converter_)
+                AudioConverterDispose(converter_);
+        }
         void set_rate(int rate_hz) noexcept;
         void receive(const AudioBufferList& input);
         void detach();
@@ -514,10 +517,10 @@ namespace {
         SystemAudioCapture::AudioCallback callback_;
         std::atomic<int> rate_hz_{0};
         int input_rate_hz_ = 0;
+        AudioConverterRef converter_ = nullptr;
+        std::vector<float> pending_;
         size_t pending_frames_ = 0;
-        std::array<std::vector<float>, SystemAudioFramer::kChannels> pending_;
-        std::array<std::array<float, kFramesPer10ms>, SystemAudioFramer::kChannels> resampled_{};
-        std::array<webrtc::PushResampler<float>, SystemAudioFramer::kChannels> resamplers_;
+        std::array<float, SystemAudioFramer::kSamplesPerFrame> resampled_{};
         SystemAudioFramer framer_;
     };
 
@@ -549,28 +552,41 @@ namespace {
             sources[channel] = static_cast<const float*>(buffer.mData) + (planar ? 0 : std::min(channel, stride - 1));
         }
         const int rate = rate_hz_.load(std::memory_order_relaxed);
+        if (rate < 8000 || rate > 384000)
+            return;
+        const size_t chunk = static_cast<size_t>(rate / 100);
         if (rate != input_rate_hz_) {
-            input_rate_hz_ = rate;
             pending_frames_ = 0;
             framer_.reset();
-            for (auto& channel : pending_) channel.assign(rate > 0 ? static_cast<size_t>(rate / 100) : 0, 0.0f);
+            if (converter_)
+                AudioConverterDispose(converter_);
+            converter_ = nullptr;
+            input_rate_hz_ = 0;
+            if (rate != kSampleRateHz) {
+                AudioStreamBasicDescription from{static_cast<double>(rate),
+                                                 kAudioFormatLinearPCM,
+                                                 kAudioFormatFlagsNativeFloatPacked,
+                                                 8,
+                                                 1,
+                                                 8,
+                                                 2,
+                                                 32,
+                                                 0};
+                auto to = from;
+                to.mSampleRate = kSampleRateHz;
+                if (AudioConverterNew(&from, &to, &converter_) != noErr)
+                    return;
+                pending_.resize(chunk * 2);
+            }
+            input_rate_hz_ = rate;
         }
-        if (rate == kSampleRateHz) {
+        if (!converter_) {
             framer_.push(sources, stride, frames, callback_);
             return;
         }
-        if (rate <= 0 || rate % 100 != 0)
-            return;
-        const size_t chunk = static_cast<size_t>(rate / 100);
-        for (size_t done = 0; done < frames;) {
-            const size_t take = std::min(frames - done, chunk - pending_frames_);
-            for (size_t channel = 0; channel < sources.size(); ++channel) {
-                for (size_t frame = 0; frame < take; ++frame)
-                    pending_[channel][pending_frames_ + frame] = sources[channel][(done + frame) * stride];
-            }
-            done += take;
-            pending_frames_ += take;
-            if (pending_frames_ == chunk) {
+        for (size_t frame = 0; frame < frames; ++frame) {
+            for (size_t c = 0; c < sources.size(); ++c) pending_[pending_frames_ * 2 + c] = sources[c][frame * stride];
+            if (++pending_frames_ == chunk) {
                 pending_frames_ = 0;
                 resample(chunk);
             }
@@ -578,12 +594,35 @@ namespace {
     }
 
     void TapReceiver::resample(size_t chunk) {
-        for (size_t channel = 0; channel < resamplers_.size(); ++channel) {
-            resamplers_[channel].Resample(webrtc::MonoView<const float>(pending_[channel].data(), chunk),
-                                          webrtc::MonoView<float>(resampled_[channel]));
+        struct Input {
+            float* data;
+            UInt32 left;
+        } input{pending_.data(), static_cast<UInt32>(chunk)};
+        auto read = [](AudioConverterRef,
+                       UInt32* count,
+                       AudioBufferList* buffers,
+                       AudioStreamPacketDescription**,
+                       void* context) -> OSStatus {
+            auto& in = *static_cast<Input*>(context);
+            *count = std::min(*count, in.left);
+            if (!*count)
+                return 1; // Temporary starvation, not end of stream.
+            buffers->mNumberBuffers = 1;
+            buffers->mBuffers[0] = {2, *count * 8, in.data};
+            in.data += *count * 2;
+            in.left -= *count;
+            return noErr;
+        };
+        for (;;) {
+            UInt32 frames = kFramesPer10ms;
+            AudioBufferList out{1, {{2, sizeof(resampled_), resampled_.data()}}};
+            const OSStatus status = AudioConverterFillComplexBuffer(converter_, read, &input, &frames, &out, nullptr);
+            if (status != noErr && status != 1)
+                return;
+            framer_.push(resampled_.data(), frames, 2, callback_);
+            if (status || !frames || !input.left)
+                return;
         }
-        const SystemAudioFramer::Channels channels{resampled_[0].data(), resampled_[1].data()};
-        framer_.push(channels, 1, kFramesPer10ms, callback_);
     }
 
     OSStatus deliver(AudioObjectID,
@@ -645,7 +684,7 @@ namespace {
         , output_(std::move(output))
         , receiver_(std::make_unique<TapReceiver>(std::move(callback)))
         , queue_(dispatch_queue_create(
-              "driscord.system-audio-tap",
+              "sysaudio.system-audio-tap",
               dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)))
         , opened_(dispatch_semaphore_create(0)) {}
 
@@ -741,7 +780,7 @@ namespace {
         } else {
             description_ = [[CATapDescription alloc] initStereoMixdownOfProcesses:objects];
         }
-        description_.name = output_ ? @"Driscord echo reference" : @"Driscord screen share";
+        description_.name = output_ ? @"Sysaudio echo reference" : @"Sysaudio screen share";
         description_.privateTap = YES;
         description_.muteBehavior = CATapUnmuted;
         OSStatus status = kAudioHardwareUnsupportedOperationError;
@@ -753,7 +792,7 @@ namespace {
             return false;
         }
         NSDictionary* properties = @{
-            @kAudioAggregateDeviceNameKey: @"Driscord screen share",
+            @kAudioAggregateDeviceNameKey: @"Sysaudio screen share",
             @kAudioAggregateDeviceUIDKey: [NSUUID UUID].UUIDString,
             @kAudioAggregateDeviceIsPrivateKey: @YES,
             @kAudioAggregateDeviceTapAutoStartKey: @NO,
@@ -853,6 +892,8 @@ namespace {
     bool SystemAudioCaptureMac::own_audio_excluded() const { return false; }
 
     bool SystemAudioCaptureMac::start(AudioCaptureScope scope, const std::string& id, AudioCallback cb) {
+        if (!cb)
+            return false;
         if (screen_capture_kit_ || tap_)
             return true;
         @autoreleasepool {

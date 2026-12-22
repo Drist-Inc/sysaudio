@@ -1,12 +1,10 @@
-#include "media/audio/system/capture.hpp"
-#include "media/media_config.hpp"
+#include "sysaudio/capture.hpp"
+
+using namespace sysaudio;
 
 #ifdef __linux__
 
-#include "media/audio/devices/selection.hpp"
-#include "media/audio/format.hpp"
-#include "media/audio/system/mixer.hpp"
-#include "utils/metrics.hpp"
+#include "sysaudio/mixer.hpp"
 
 #include <algorithm>
 #include <array>
@@ -26,15 +24,15 @@
 #include <pulse/pulseaudio.h>
 #include <unistd.h>
 
-#include "log.hpp"
+#include "platform.hpp"
 
 namespace {
-    using Clock = utils::MetricsClock;
+    using Clock = std::chrono::steady_clock;
 
-    constexpr size_t kFrameBytes = driscord::media::kSystemAudioChannels * sizeof(float);
-    constexpr size_t kPrebufferFrames = driscord::media::kSystemPrebufferFrames;
-    constexpr size_t kMaxBufferedFrames = driscord::media::kSystemMaxBufferedFrames;
-    using driscord::media::kPaEnumerateTimeout;
+    constexpr size_t kFrameBytes = sysaudio::kSystemAudioChannels * sizeof(float);
+    constexpr size_t kPrebufferFrames = sysaudio::kSystemPrebufferFrames;
+    constexpr size_t kMaxBufferedFrames = sysaudio::kSystemMaxBufferedFrames;
+    using sysaudio::kPaEnumerateTimeout;
 
     struct PaMainloopDeleter {
         void operator()(pa_mainloop* ml) const noexcept { pa_mainloop_free(ml); }
@@ -52,10 +50,10 @@ namespace {
     using PaMainloopPtr = std::unique_ptr<pa_mainloop, PaMainloopDeleter>;
     using PaContextPtr = std::unique_ptr<pa_context, PaContextDeleter>;
     using PaOperationPtr = std::unique_ptr<pa_operation, PaOperationDeleter>;
-    using driscord::media::kFrameDuration;
-    using driscord::media::kFramesPer10ms;
-    using driscord::media::kSampleRateHz;
-    using driscord::media::kSystemAudioChannels;
+    using sysaudio::kFrameDuration;
+    using sysaudio::kFramesPer10ms;
+    using sysaudio::kSampleRateHz;
+    using sysaudio::kSystemAudioChannels;
 
     struct CaptureSpec {
         pa_sample_spec sample{};
@@ -64,7 +62,7 @@ namespace {
 
     CaptureSpec make_capture_spec(uint32_t max_length) {
         CaptureSpec spec;
-        spec.sample.format = PA_SAMPLE_FLOAT32LE;
+        spec.sample.format = PA_SAMPLE_FLOAT32NE;
         spec.sample.rate = static_cast<uint32_t>(kSampleRateHz);
         spec.sample.channels = static_cast<uint8_t>(kSystemAudioChannels);
         spec.buffer.maxlength = max_length;
@@ -168,6 +166,8 @@ namespace {
         ~SystemAudioCaptureLinux() override { stop(); }
 
         bool start(AudioCaptureScope scope, const std::string& id, AudioCallback cb) override {
+            if (!cb)
+                return false;
             if (running_) {
                 return true;
             }
@@ -211,6 +211,7 @@ namespace {
             target_ = id;
             process_ = 0;
             sandbox_.reset();
+            default_sink_.clear();
             sink_index_ = PA_INVALID_INDEX;
             switch (scope) {
                 case AudioCaptureScope::Everything:
@@ -273,7 +274,7 @@ namespace {
                 LOG_ERROR() << "pa_threaded_mainloop_new failed";
                 return false;
             }
-            context_ = pa_context_new(pa_threaded_mainloop_get_api(loop_), "driscord");
+            context_ = pa_context_new(pa_threaded_mainloop_get_api(loop_), "sysaudio");
             if (!context_) {
                 LOG_ERROR() << "pa_context_new failed";
                 return false;
@@ -286,10 +287,23 @@ namespace {
             }
 
             pa_threaded_mainloop_lock(loop_);
-            bool ready = wait_until_ready() && (scope_ != AudioCaptureScope::Device || resolve_sink_blocking());
+            timed_out_ = false;
+            auto* timer = pa_context_rttime_new(
+                context_,
+                pa_rtclock_now() + std::chrono::duration_cast<std::chrono::microseconds>(kPaEnumerateTimeout).count(),
+                [](pa_mainloop_api*, pa_time_event*, const timeval*, void* data) {
+                    auto* self = static_cast<SystemAudioCaptureLinux*>(data);
+                    self->timed_out_ = true;
+                    pa_threaded_mainloop_signal(self->loop_, 0);
+                },
+                this);
+            bool ready =
+                timer && wait_until_ready() && (scope_ != AudioCaptureScope::Device || resolve_sink_blocking());
             if (ready && scope_ == AudioCaptureScope::EchoReference) {
                 ready = resolve_echo_output();
             }
+            if (timer)
+                pa_threaded_mainloop_get_api(loop_)->time_free(timer);
             if (ready) {
                 pa_context_set_subscribe_callback(context_, &on_subscription, this);
                 if (scope_ == AudioCaptureScope::EchoReference) {
@@ -328,6 +342,8 @@ namespace {
 
         bool wait_until_ready() {
             for (;;) {
+                if (timed_out_)
+                    return false;
                 const auto state = pa_context_get_state(context_);
                 if (state == PA_CONTEXT_READY) {
                     return true;
@@ -344,11 +360,15 @@ namespace {
             if (!operation) {
                 return false;
             }
-            while (pa_operation_get_state(operation) == PA_OPERATION_RUNNING) {
+            while (!timed_out_ && PA_CONTEXT_IS_GOOD(pa_context_get_state(context_)) &&
+                   pa_operation_get_state(operation) == PA_OPERATION_RUNNING) {
                 pa_threaded_mainloop_wait(loop_);
             }
+            const bool done = pa_operation_get_state(operation) == PA_OPERATION_DONE;
+            if (!done)
+                pa_operation_cancel(operation);
             pa_operation_unref(operation);
-            return true;
+            return done;
         }
 
         static void unref(pa_operation* operation) {
@@ -370,7 +390,7 @@ namespace {
 
         bool resolve_echo_output() {
             output_ordinals_.clear();
-            if (target_ == driscord::media::kDefaultAudioDeviceId) {
+            if (target_ == sysaudio::kDefaultAudioDeviceId) {
                 if (!wait_for(pa_context_get_server_info(context_, &on_echo_server, this)))
                     return false;
                 if (default_sink_.empty() ||
@@ -397,8 +417,8 @@ namespace {
             if (eol == 0 && info && info->monitor_source_name) {
                 const std::string name = info->description ? info->description : "Unnamed audio device";
                 const auto ordinal = self->output_ordinals_[name]++;
-                if (self->target_ == driscord::media::kDefaultAudioDeviceId ||
-                    self->target_ == driscord::media::detail::make_audio_device_id({}, name, ordinal))
+                if (self->target_ == sysaudio::kDefaultAudioDeviceId ||
+                    self->target_ == sysaudio::detail::device_id(name, ordinal))
                     self->open_echo_stream(*info);
             }
             pa_threaded_mainloop_signal(self->loop_, 0);
@@ -463,7 +483,10 @@ namespace {
             }
             auto input = std::make_unique<InputStream>(
                 InputStream{.owner = this, .sink_input = sink_input, .sink = sink, .stream = stream, .framer = {}});
-            pa_stream_set_monitor_stream(stream, sink_input);
+            if (pa_stream_set_monitor_stream(stream, sink_input) < 0) {
+                pa_stream_unref(stream);
+                return;
+            }
             pa_stream_set_read_callback(stream, &on_read, input.get());
             if (pa_stream_connect_record(
                     stream,
@@ -526,7 +549,7 @@ namespace {
             const auto facility = event & PA_SUBSCRIPTION_EVENT_FACILITY_MASK;
             const auto type = event & PA_SUBSCRIPTION_EVENT_TYPE_MASK;
             if (self->scope_ == AudioCaptureScope::EchoReference) {
-                if (facility == PA_SUBSCRIPTION_EVENT_SERVER && self->target_ == driscord::media::kDefaultAudioDeviceId)
+                if (facility == PA_SUBSCRIPTION_EVENT_SERVER && self->target_ == sysaudio::kDefaultAudioDeviceId)
                     unref(pa_context_get_server_info(context, &on_echo_server, self));
                 return;
             }
@@ -574,6 +597,7 @@ namespace {
         std::thread mix_thread_;
         SystemAudioMixer mixer_{kPrebufferFrames, kMaxBufferedFrames};
 
+        bool timed_out_ = false;
         pa_threaded_mainloop* loop_ = nullptr;
         pa_context* context_ = nullptr;
         uint32_t sink_index_ = PA_INVALID_INDEX;
@@ -657,7 +681,7 @@ namespace {
     }
 } // namespace
 
-PulseServerState probe_pulse_server(std::chrono::milliseconds timeout) {
+PulseServerState sysaudio::probe_pulse_server(std::chrono::milliseconds timeout) {
     const auto deadline = Clock::now() + timeout;
     PaMainloopPtr ml{pa_mainloop_new()};
     if (!ml) {
@@ -665,7 +689,7 @@ PulseServerState probe_pulse_server(std::chrono::milliseconds timeout) {
         return PulseServerState::Absent;
     }
 
-    PaContextPtr ctx{pa_context_new(pa_mainloop_get_api(ml.get()), "driscord_server_probe")};
+    PaContextPtr ctx{pa_context_new(pa_mainloop_get_api(ml.get()), "sysaudio_server_probe")};
     if (!ctx) {
         LOG_ERROR() << "pa_context_new failed";
         return PulseServerState::Absent;
@@ -674,7 +698,7 @@ PulseServerState probe_pulse_server(std::chrono::milliseconds timeout) {
     return pa_connect_until(ml.get(), ctx.get(), deadline);
 }
 
-bool pulse_playout_on_default_sink() {
+bool sysaudio::pulse_playout_on_default_sink() {
     struct Route {
         uint32_t sink = PA_INVALID_INDEX;
         unsigned matched = 0;
@@ -700,7 +724,7 @@ bool pulse_playout_on_default_sink() {
     };
     // This is only an opportunity to reuse playout. Fall back to normal selection on any uncertainty.
     return pa_enumerate(
-               "driscord_playout_probe",
+               "sysaudio_playout_probe",
                std::chrono::milliseconds(50),
                [&](pa_context* ctx) { return pa_context_get_sink_info_by_name(ctx, "@DEFAULT_SINK@", sink, &route); },
                [&](pa_context* ctx) { return pa_context_get_sink_input_info_list(ctx, input, &route); }) &&
@@ -742,7 +766,7 @@ std::vector<AudioCaptureTarget> SystemAudioCapture::list_targets() {
     };
 
     pa_enumerate(
-        "driscord_target_lister",
+        "sysaudio_target_lister",
         kPaEnumerateTimeout,
         [&](pa_context* ctx) { return pa_context_get_sink_input_info_list(ctx, on_input, &targets); },
         [&](pa_context* ctx) { return pa_context_get_sink_info_list(ctx, on_sink, &targets); });
