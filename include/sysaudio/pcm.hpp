@@ -13,7 +13,10 @@ namespace sysaudio {
     inline int16_t to_s16(float value) {
         if (std::isnan(value))
             return 0;
-        return static_cast<int16_t>(std::round(std::clamp(value * 32768.f, -32768.f, 32767.f)));
+
+        // Add the signed half step in double so the float just below 0.5 still truncates to zero.
+        const double scaled = std::clamp(value * 32768.f, -32768.f, 32767.f);
+        return static_cast<int16_t>(scaled + std::copysign(0.5f, value));
     }
 
     inline void float_to_s16(std::span<const float> in, std::span<int16_t> out) {

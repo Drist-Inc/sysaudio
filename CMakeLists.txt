@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(sysaudio VERSION 0.1.0 LANGUAGES CXX)
+project(sysaudio VERSION 0.1.1 LANGUAGES CXX)
 
 option(SYSAUDIO_BUILD_TESTS "Build sysaudio tests" ${PROJECT_IS_TOP_LEVEL})
 option(SYSAUDIO_ENABLE_CAPTURE "Enable native desktop capture" ON)

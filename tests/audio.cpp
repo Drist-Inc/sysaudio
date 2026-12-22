@@ -1,14 +1,54 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <algorithm>
 #include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <span>
 #include <sysaudio/capture.hpp>
 #include <sysaudio/mixer.hpp>
 #include <thread>
 
 using namespace sysaudio;
 
+static void test_float_to_s16() {
+    constexpr int batch = 256;
+    for (int base = INT16_MIN; base <= INT16_MAX; base += batch) {
+        float samples[3 * batch];
+        for (int i = 0; i < batch; ++i) {
+            const float half = (base + i + 0.5f) / 32768.f;
+            samples[3 * i] = std::nextafter(half, -INFINITY);
+            samples[3 * i + 1] = half;
+            samples[3 * i + 2] = std::nextafter(half, INFINITY);
+        }
+
+        int16_t pcm[3 * batch]{};
+        float_to_s16(samples, pcm);
+        for (int i = 0; i < 3 * batch; ++i)
+            assert(pcm[i] == std::round(std::clamp(samples[i] * 32768.f, -32768.f, 32767.f)));
+
+        const float* channels[] = {samples, samples + 1};
+        int16_t interleaved[3 * batch]{};
+        float_to_s16(channels, 2, 0, interleaved);
+        assert(std::ranges::equal(pcm, interleaved));
+    }
+
+    const float limits[] = {NAN, -NAN, INFINITY, -INFINITY, 2.f, -2.f, 1.f};
+    int16_t pcm[] = {7, 7, 7, 7, 7, 7, 7};
+    float_to_s16(limits, std::span(pcm).first(6));
+    assert(pcm[0] == 0 && pcm[1] == 0 && pcm[2] == 32767 && pcm[3] == -32768);
+    assert(pcm[4] == 32767 && pcm[5] == -32768 && pcm[6] == 7);
+
+    const float* channels[] = {limits, limits + 1};
+    int16_t partial[] = {7, 7, 7};
+    float_to_s16(channels, 2, 1, partial);
+    assert(partial[0] == 32767 && partial[1] == -32768 && partial[2] == 7);
+}
+
 int main() {
+    test_float_to_s16();
+
     SystemAudioFramer framer;
     int calls = 0;
     auto sink = [&](std::span<const int16_t> pcm) {
