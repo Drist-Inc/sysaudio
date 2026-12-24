@@ -1,2 +1,4 @@
 #include <sysaudio/capture.hpp>
-int main() { return sysaudio::SystemAudioCapture::create() ? 0 : 1; }
+#include <sysaudio/device.hpp>
+
+int main() { return (sysaudio::SystemAudioCapture::create() && sysaudio::AudioDeviceEngine::create()) ? 0 : 1; }

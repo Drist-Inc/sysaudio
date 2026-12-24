@@ -7,6 +7,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sysaudio/capture.hpp>
+#include <sysaudio/device.hpp>
 #include <unistd.h>
 
 int main() {
@@ -23,6 +24,13 @@ int main() {
     auto start = std::chrono::steady_clock::now();
     assert(!capture->start(sysaudio::AudioCaptureScope::Everything, "", [](auto) {}));
     assert(std::chrono::steady_clock::now() - start >= std::chrono::seconds(2));
+
+    auto engine = sysaudio::AudioDeviceEngine::create();
+    auto dev_start = std::chrono::steady_clock::now();
+    assert(engine->list_devices(sysaudio::AudioDirection::Output).empty());
+    assert(std::chrono::steady_clock::now() - dev_start >= std::chrono::seconds(2));
+    assert(!engine->output_running());
+    assert(!engine->input_running());
     close(fd);
     unlink(addr.sun_path);
     rmdir(dir);
