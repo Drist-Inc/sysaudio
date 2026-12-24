@@ -19,15 +19,15 @@
 
 using namespace sysaudio;
 
-#if defined(__SANITIZE_ADDRESS__)
-#define SYSAUDIO_HAS_ASAN 1
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define SYSAUDIO_HAS_ALLOC_SANITIZER 1
 #elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define SYSAUDIO_HAS_ASAN 1
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+#define SYSAUDIO_HAS_ALLOC_SANITIZER 1
 #endif
 #endif
 
-#ifndef SYSAUDIO_HAS_ASAN
+#ifndef SYSAUDIO_HAS_ALLOC_SANITIZER
 namespace {
     thread_local bool g_count_allocs = false;
     thread_local size_t g_alloc_count = 0;
