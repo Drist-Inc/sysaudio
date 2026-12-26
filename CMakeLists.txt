@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.21)
 project(sysaudio VERSION 0.2.0 LANGUAGES CXX)
 
+include(cmake/ReproducibleBuild.cmake)
+
 option(SYSAUDIO_BUILD_TESTS "Build sysaudio tests" ${PROJECT_IS_TOP_LEVEL})
 option(SYSAUDIO_ENABLE_CAPTURE "Enable native desktop capture" ON)
 option(SYSAUDIO_ENABLE_AVX2 "Build the runtime-dispatched AVX2 PCM converter" ON)
