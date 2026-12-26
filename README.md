@@ -23,10 +23,21 @@ ctest --test-dir build --output-on-failure
 cmake --install build --prefix "$PWD/install"
 ```
 
-On x86, the PCM converter selects an AVX2 implementation once at runtime and
-uses the scalar implementation on older CPUs. To build and test that fallback
-path explicitly, configure a second tree with `-DSYSAUDIO_ENABLE_AVX2=OFF`.
-Only the AVX2 source is compiled with AVX2 instructions.
+On x86_64, the PCM and DSP kernels select the fastest supported backend once at
+runtime via CPUID + XCR0 (`AVX-512F+VL`, `AVX2+FMA`, `SSE2`, or `Scalar`). On
+ARM64, NEON is used as the baseline SIMD backend. Each SIMD tier lives in its
+own translation unit with strict ISA isolation (no `AVX-512BW` or `AVX-512DQ`
+instructions are emitted). To test fallback paths explicitly, configure with
+`-DSYSAUDIO_ENABLE_AVX512=OFF`, `-DSYSAUDIO_ENABLE_AVX2=OFF`, or
+`-DSYSAUDIO_ENABLE_BASELINE_SIMD=OFF`.
+
+## DSP and PCM Primitives (`<sysaudio/pcm.hpp>`)
+
+- Format conversion: `float_to_s16`, `float_s16_to_s16`, `s16_to_float_s16`, `s16_to_float_norm`
+- Gain and clamping (NaN-safe): `scale_float_s16`, `apply_gain_f32`
+- Mixing: `mix_add_f32`, `mix_add_s16` (unscaled saturating and float-scaled)
+- Metering: `sum_squares_f32`, `sum_squares_s16`, `rms_dbfs`, `peak_abs_f32`
+- Introspection: `active_simd_backend()`, `simd_backend_name()`
 
 Use `find_package(sysaudio CONFIG REQUIRED)` with the install prefix on
 `CMAKE_PREFIX_PATH`, or use `add_subdirectory(sysaudio)`. Link `sysaudio::sysaudio`.

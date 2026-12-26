@@ -39,9 +39,8 @@ void SystemAudioMixer::pull(std::span<int16_t> out) {
     for (auto& [_, buffer] : sources_) {
         float* next = mixed_.data();
         buffer.pop(out.size(), [&next](std::span<const float> run) {
-            for (const float sample : run) {
-                *next++ += sample;
-            }
+            sysaudio::mix_add_f32(std::span<float>(next, run.size()), run);
+            next += run.size();
         });
     }
     sysaudio::float_to_s16(mixed_, out);
