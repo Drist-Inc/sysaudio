@@ -46,6 +46,13 @@ namespace {
     constexpr DWORD kWaitTimeoutMs = 50;
     constexpr DWORD kReopenBackoffMs = 100;
 
+    constexpr bool is_invalidated(HRESULT hr) noexcept {
+        return hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED;
+    }
+
+    static_assert(is_invalidated(AUDCLNT_E_DEVICE_INVALIDATED) && is_invalidated(AUDCLNT_E_RESOURCES_INVALIDATED));
+    static_assert(!is_invalidated(AUDCLNT_S_BUFFER_EMPTY) && !is_invalidated(E_FAIL));
+
     // PKEY_Device_FriendlyName defined locally to avoid INITGUID linkage dependencies.
     const PROPERTYKEY kFriendlyNameKey = {
         {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}},
@@ -143,7 +150,7 @@ namespace {
             using RevertFn = BOOL(WINAPI*)(HANDLE);
             auto set_fn = reinterpret_cast<SetFn>(GetProcAddress(module_, "AvSetMmThreadCharacteristicsW"));
             revert_fn_ = reinterpret_cast<RevertFn>(GetProcAddress(module_, "AvRevertMmThreadCharacteristics"));
-            if (set_fn) {
+            if (set_fn && revert_fn_) {
                 DWORD task_index = 0;
                 handle_ = set_fn(task_name, &task_index);
             }
@@ -205,7 +212,7 @@ namespace {
         props.eCategory = AudioCategory_GameChat;
         props.Options = AUDCLNT_STREAMOPTIONS_NONE;
         const HRESULT hr = client2->SetClientProperties(&props);
-        if (FAILED(hr) && hr != AUDCLNT_E_DEVICE_INVALIDATED) {
+        if (FAILED(hr) && !is_invalidated(hr)) {
             props.eCategory = AudioCategory_Other;
             (void) client2->SetClientProperties(&props);
         }
@@ -225,14 +232,12 @@ namespace {
 #endif
     }
 
-    uint32_t compute_delay_ms(IAudioClient* client, UINT32 buffered_frames, int sample_rate_hz) noexcept {
-        uint64_t total_ms = 0;
-        if (client) {
-            REFERENCE_TIME latency_100ns = 0;
-            if (SUCCEEDED(client->GetStreamLatency(&latency_100ns)) && latency_100ns > 0) {
-                total_ms += static_cast<uint64_t>(latency_100ns) / 10000;
-            }
-        }
+    uint64_t stream_latency_ms(IAudioClient* client) noexcept {
+        REFERENCE_TIME latency = 0;
+        return SUCCEEDED(client->GetStreamLatency(&latency)) && latency > 0 ? latency / 10000 : 0;
+    }
+
+    uint32_t compute_delay_ms(uint64_t total_ms, UINT32 buffered_frames, int sample_rate_hz) noexcept {
         if (sample_rate_hz > 0) {
             total_ms += (static_cast<uint64_t>(buffered_frames) * 1000) / static_cast<uint64_t>(sample_rate_hz);
         }
@@ -299,6 +304,10 @@ namespace {
 
         bool start_input(std::string_view device_id, AudioStreamConfig config, CaptureCallback cb) override {
             std::lock_guard lock(control_mutex_);
+            if (!cb || !config.valid()) {
+                return false;
+            }
+            stop_input_locked();
             return start_input_locked(device_id, config, std::move(cb));
         }
 
@@ -316,13 +325,17 @@ namespace {
                 input_device_id_ = normalized;
                 return true;
             }
-            auto saved_cb = input_callback_;
-            const auto saved_cfg = input_config_;
-            return start_input_locked(normalized, saved_cfg, std::move(saved_cb));
+            // Drain the audio thread before moving a potentially mutable callback.
+            auto saved_cb = stop_input_locked();
+            return start_input_locked(normalized, input_config_, std::move(saved_cb));
         }
 
         bool start_output(std::string_view device_id, AudioStreamConfig config, PlayoutCallback cb) override {
             std::lock_guard lock(control_mutex_);
+            if (!cb || !config.valid()) {
+                return false;
+            }
+            stop_output_locked();
             return start_output_locked(device_id, config, std::move(cb));
         }
 
@@ -340,9 +353,8 @@ namespace {
                 output_device_id_ = normalized;
                 return true;
             }
-            auto saved_cb = output_callback_;
-            const auto saved_cfg = output_config_;
-            return start_output_locked(normalized, saved_cfg, std::move(saved_cb));
+            auto saved_cb = stop_output_locked();
+            return start_output_locked(normalized, output_config_, std::move(saved_cb));
         }
 
         uint32_t capture_delay_ms() const override { return input_delay_ms_.load(std::memory_order_relaxed); }
@@ -498,11 +510,6 @@ namespace {
         }
 
         bool start_input_locked(std::string_view device_id, AudioStreamConfig config, CaptureCallback cb) {
-            if (!cb || !config.valid()) {
-                return false;
-            }
-            stop_input_locked();
-
             if (!input_framer_.configure(config)) {
                 return false;
             }
@@ -534,7 +541,7 @@ namespace {
             return true;
         }
 
-        void stop_input_locked() {
+        CaptureCallback stop_input_locked() {
             input_running_.store(false, std::memory_order_release);
             if (input_stop_event_) {
                 SetEvent(input_stop_event_);
@@ -544,8 +551,8 @@ namespace {
             }
             close_input_events();
             input_framer_.reset();
-            input_callback_ = nullptr;
             input_delay_ms_.store(0, std::memory_order_relaxed);
+            return std::exchange(input_callback_, {});
         }
 
         void close_input_events() noexcept {
@@ -569,6 +576,7 @@ namespace {
                 startup_state.store(-1, std::memory_order_release);
                 return;
             }
+            auto latency_ms = stream_latency_ms(client.Get());
             startup_state.store(1, std::memory_order_release);
 
             const HANDLE handles[2] = {input_stop_event_, input_ready_event_};
@@ -585,7 +593,7 @@ namespace {
                 bool invalidated = false;
                 UINT32 packet_frames = 0;
                 HRESULT hr = capture->GetNextPacketSize(&packet_frames);
-                if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
+                if (is_invalidated(hr)) {
                     invalidated = true;
                 }
 
@@ -595,11 +603,11 @@ namespace {
                     UINT32 num_frames = 0;
                     DWORD flags = 0;
                     hr = capture->GetBuffer(&data, &num_frames, &flags, nullptr, nullptr);
-                    if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
+                    if (is_invalidated(hr)) {
                         invalidated = true;
                         break;
                     }
-                    if (FAILED(hr)) {
+                    if (FAILED(hr) || hr == AUDCLNT_S_BUFFER_EMPTY) {
                         break;
                     }
 
@@ -607,7 +615,7 @@ namespace {
                         input_overruns_.fetch_add(1, std::memory_order_relaxed);
                     }
 
-                    const uint32_t delay_ms = compute_delay_ms(client.Get(), num_frames, sample_rate_hz);
+                    const uint32_t delay_ms = compute_delay_ms(latency_ms, num_frames, sample_rate_hz);
                     input_delay_ms_.store(delay_ms, std::memory_order_relaxed);
 
                     auto emit = [this, delay_ms, frame_frames, channels, sample_rate_hz](std::span<const int16_t> pcm) {
@@ -633,9 +641,13 @@ namespace {
                         }
                     }
 
-                    capture->ReleaseBuffer(num_frames);
+                    hr = capture->ReleaseBuffer(num_frames);
+                    if (FAILED(hr)) {
+                        invalidated = is_invalidated(hr);
+                        break;
+                    }
                     hr = capture->GetNextPacketSize(&packet_frames);
-                    if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
+                    if (is_invalidated(hr)) {
                         invalidated = true;
                     }
                 }
@@ -652,6 +664,7 @@ namespace {
                             break;
                         }
                         if (open_capture_client(input_device_id_, input_config_, input_ready_event_, client, capture)) {
+                            latency_ms = stream_latency_ms(client.Get());
                             break;
                         }
                     }
@@ -664,11 +677,6 @@ namespace {
         }
 
         bool start_output_locked(std::string_view device_id, AudioStreamConfig config, PlayoutCallback cb) {
-            if (!cb || !config.valid()) {
-                return false;
-            }
-            stop_output_locked();
-
             if (!output_framer_.configure(config)) {
                 return false;
             }
@@ -701,7 +709,7 @@ namespace {
             return true;
         }
 
-        void stop_output_locked() {
+        PlayoutCallback stop_output_locked() {
             output_running_.store(false, std::memory_order_release);
             output_on_default_.store(false, std::memory_order_release);
             if (output_stop_event_) {
@@ -716,8 +724,8 @@ namespace {
                 active_output_endpoint_id_.clear();
             }
             output_framer_.reset();
-            output_callback_ = nullptr;
             output_delay_ms_.store(0, std::memory_order_relaxed);
+            return std::exchange(output_callback_, {});
         }
 
         void close_output_events() noexcept {
@@ -753,6 +761,7 @@ namespace {
                 return;
             }
             update_active_output_id(resolved_id);
+            auto latency_ms = stream_latency_ms(client.Get());
             startup_state.store(1, std::memory_order_release);
 
             const HANDLE handles[2] = {output_stop_event_, output_ready_event_};
@@ -776,21 +785,21 @@ namespace {
 
                 UINT32 padding = 0;
                 HRESULT hr = client->GetCurrentPadding(&padding);
-                bool invalidated = (hr == AUDCLNT_E_DEVICE_INVALIDATED);
+                bool invalidated = is_invalidated(hr);
 
                 if (!invalidated && SUCCEEDED(hr)) {
                     if (!first_tick && padding == 0) {
                         output_underruns_.fetch_add(1, std::memory_order_relaxed);
                     }
                     first_tick = false;
-                    output_delay_ms_.store(compute_delay_ms(client.Get(), padding, sample_rate_hz),
+                    output_delay_ms_.store(compute_delay_ms(latency_ms, padding, sample_rate_hz),
                                            std::memory_order_relaxed);
 
                     const UINT32 available = buffer_frames > padding ? buffer_frames - padding : 0;
                     if (available > 0) {
                         BYTE* data = nullptr;
                         hr = render->GetBuffer(available, &data);
-                        if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
+                        if (is_invalidated(hr)) {
                             invalidated = true;
                         } else if (SUCCEEDED(hr) && data) {
                             const auto res = output_framer_.pull(
@@ -798,7 +807,7 @@ namespace {
                                                    static_cast<size_t>(available) * channels),
                                 pull_10ms);
                             hr = render->ReleaseBuffer(available, 0);
-                            if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
+                            if (is_invalidated(hr)) {
                                 invalidated = true;
                             }
                             output_callbacks_.fetch_add(res.callbacks, std::memory_order_relaxed);
@@ -813,6 +822,7 @@ namespace {
                     }
                     render.Reset();
                     client.Reset();
+                    update_active_output_id({});
                     output_framer_.reset();
                     first_tick = true;
                     while (output_running_.load(std::memory_order_acquire)) {
@@ -827,6 +837,7 @@ namespace {
                                                buffer_frames,
                                                resolved_id)) {
                             update_active_output_id(resolved_id);
+                            latency_ms = stream_latency_ms(client.Get());
                             break;
                         }
                     }

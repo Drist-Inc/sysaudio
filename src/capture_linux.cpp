@@ -4,7 +4,9 @@ using namespace sysaudio;
 
 #ifdef __linux__
 
-#include "sysaudio/mixer.hpp"
+#include "callback_gate.hpp"
+#include "capture_ring.hpp"
+#include "pcm_internal.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +16,7 @@ using namespace sysaudio;
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -30,8 +33,6 @@ namespace {
     using Clock = std::chrono::steady_clock;
 
     constexpr size_t kFrameBytes = sysaudio::kSystemAudioChannels * sizeof(float);
-    constexpr size_t kPrebufferFrames = sysaudio::kSystemPrebufferFrames;
-    constexpr size_t kMaxBufferedFrames = sysaudio::kSystemMaxBufferedFrames;
     using sysaudio::kPaEnumerateTimeout;
 
     struct PaMainloopDeleter {
@@ -50,7 +51,6 @@ namespace {
     using PaMainloopPtr = std::unique_ptr<pa_mainloop, PaMainloopDeleter>;
     using PaContextPtr = std::unique_ptr<pa_context, PaContextDeleter>;
     using PaOperationPtr = std::unique_ptr<pa_operation, PaOperationDeleter>;
-    using sysaudio::kFrameDuration;
     using sysaudio::kFramesPer10ms;
     using sysaudio::kSampleRateHz;
     using sysaudio::kSystemAudioChannels;
@@ -166,44 +166,49 @@ namespace {
         ~SystemAudioCaptureLinux() override { stop(); }
 
         bool start(AudioCaptureScope scope, const std::string& id, AudioCallback cb) override {
+            std::lock_guard lock(control_mutex_);
             if (!cb)
                 return false;
             if (running_) {
                 return true;
             }
+            if (loop_)
+                teardown();
             if (!select(scope, id)) {
                 return false;
             }
+            sysaudio::detail::warm_up_dsp();
             callback_ = std::move(cb);
             if (!connect()) {
                 teardown();
                 return false;
             }
-            running_ = true;
-            if (scope_ != AudioCaptureScope::EchoReference)
-                mix_thread_ = std::thread([this] { mix_loop(); });
+            if (scope_ != AudioCaptureScope::EchoReference) {
+                try {
+                    mix_thread_ = std::thread([this] { mix_loop(); });
+                } catch (const std::system_error&) {
+                    teardown();
+                    return false;
+                }
+            }
             return true;
         }
 
         bool own_audio_excluded() const override { return false; }
 
         void stop() override {
-            if (!running_.exchange(false)) {
-                return;
-            }
-            if (mix_thread_.joinable()) {
-                mix_thread_.join();
-            }
-            teardown();
+            std::lock_guard lock(control_mutex_);
+            if (loop_)
+                teardown();
         }
 
     private:
         struct InputStream {
             SystemAudioCaptureLinux* owner = nullptr;
-            uint32_t sink_input = PA_INVALID_INDEX;
             uint32_t sink = PA_INVALID_INDEX;
             pa_stream* stream = nullptr;
             SystemAudioFramer framer;
+            std::unique_ptr<sysaudio::detail::CaptureRing> samples;
         };
 
         bool select(AudioCaptureScope scope, const std::string& id) {
@@ -286,6 +291,7 @@ namespace {
                 return false;
             }
 
+            loop_started_ = true;
             pa_threaded_mainloop_lock(loop_);
             timed_out_ = false;
             auto* timer = pa_context_rttime_new(
@@ -313,14 +319,19 @@ namespace {
                     scan_inputs();
                 }
             }
+            running_ = ready;
             pa_threaded_mainloop_unlock(loop_);
             return ready;
         }
 
         void teardown() {
-            if (loop_) {
-                pa_threaded_mainloop_lock(loop_);
+            running_ = false;
+            if (loop_started_) {
+                pa_threaded_mainloop_stop(loop_);
+                loop_started_ = false;
             }
+            if (mix_thread_.joinable())
+                mix_thread_.join();
             for (auto& [_, input] : inputs_) {
                 close_stream(*input);
             }
@@ -333,11 +344,10 @@ namespace {
                 context_ = nullptr;
             }
             if (loop_) {
-                pa_threaded_mainloop_unlock(loop_);
-                pa_threaded_mainloop_stop(loop_);
                 pa_threaded_mainloop_free(loop_);
                 loop_ = nullptr;
             }
+            callback_ = nullptr;
         }
 
         bool wait_until_ready() {
@@ -435,10 +445,10 @@ namespace {
             if (!stream)
                 return;
             auto input = std::make_unique<InputStream>(InputStream{.owner = this,
-                                                                   .sink_input = PA_INVALID_INDEX,
                                                                    .sink = sink.index,
                                                                    .stream = stream,
-                                                                   .framer = {}});
+                                                                   .framer = {},
+                                                                   .samples = {}});
             pa_stream_set_read_callback(stream, &on_read, input.get());
             if (pa_stream_connect_record(
                     stream,
@@ -459,8 +469,7 @@ namespace {
             const bool capture = wanted(info);
             const auto found = inputs_.find(info.index);
             if (found != inputs_.end() && (!capture || found->second->sink != info.sink)) {
-                close_stream(*found->second);
-                inputs_.erase(found);
+                forget(info.index);
             }
             if (capture && !inputs_.contains(info.index)) {
                 open_stream(info.index, info.sink);
@@ -471,6 +480,7 @@ namespace {
             const auto found = inputs_.find(sink_input);
             if (found != inputs_.end()) {
                 close_stream(*found->second);
+                std::lock_guard lock(inputs_gate_);
                 inputs_.erase(found);
             }
         }
@@ -481,8 +491,13 @@ namespace {
             if (!stream) {
                 return;
             }
-            auto input = std::make_unique<InputStream>(
-                InputStream{.owner = this, .sink_input = sink_input, .sink = sink, .stream = stream, .framer = {}});
+            auto input = std::make_unique<InputStream>(InputStream{
+                .owner = this,
+                .sink = sink,
+                .stream = stream,
+                .framer = {},
+                .samples = std::make_unique<sysaudio::detail::CaptureRing>(),
+            });
             if (pa_stream_set_monitor_stream(stream, sink_input) < 0) {
                 pa_stream_unref(stream);
                 return;
@@ -499,6 +514,7 @@ namespace {
                 pa_stream_unref(stream);
                 return;
             }
+            std::lock_guard lock(inputs_gate_);
             inputs_.emplace(sink_input, std::move(input));
         }
 
@@ -509,24 +525,35 @@ namespace {
                 pa_stream_unref(input.stream);
                 input.stream = nullptr;
             }
-            mixer_.remove(input.sink_input);
         }
 
         void mix_loop() {
-            std::array<int16_t, SystemAudioFramer::kSamplesPerFrame> frame{};
-            auto next = Clock::now();
+            auto next = Clock::now() + kFrameDuration;
             while (running_) {
-                next += kFrameDuration;
                 std::this_thread::sleep_until(next);
-                mixer_.pull(frame);
-                if (callback_) {
-                    callback_(frame);
+                if (!running_)
+                    break;
+                std::array<float, SystemAudioFramer::kSamplesPerFrame> mixed{};
+                // Keep the 10 ms cadence even while the mainloop changes the stream list.
+                if (std::unique_lock lock(inputs_gate_, std::try_to_lock); lock) {
+                    for (auto& [_, input] : inputs_)
+                        input->samples->mix(mixed);
                 }
+                std::array<int16_t, SystemAudioFramer::kSamplesPerFrame> frame;
+                sysaudio::float_to_s16(mixed, frame);
+                callback_(frame);
+                next += kFrameDuration;
+                const auto now = Clock::now();
+                if (next <= now)
+                    next = now + kFrameDuration;
             }
         }
 
-        static void on_context_state(pa_context*, void* self) {
-            pa_threaded_mainloop_signal(static_cast<SystemAudioCaptureLinux*>(self)->loop_, 0);
+        static void on_context_state(pa_context* context, void* data) {
+            auto* self = static_cast<SystemAudioCaptureLinux*>(data);
+            if (!PA_CONTEXT_IS_GOOD(pa_context_get_state(context)))
+                self->running_ = false;
+            pa_threaded_mainloop_signal(self->loop_, 0);
         }
 
         static void on_sink_info(pa_context*, const pa_sink_info* info, int eol, void* data) {
@@ -580,14 +607,14 @@ namespace {
                     else
                         input->framer.push_silence(bytes / kFrameBytes, input->owner->callback_);
                 } else if (samples) {
-                    input->owner->mixer_.push(input->sink_input,
-                                              static_cast<const float*>(samples),
-                                              bytes / kFrameBytes);
+                    input->samples->push({static_cast<const float*>(samples), bytes / kFrameBytes * kSystemAudioChannels});
                 }
-                pa_stream_drop(stream);
+                if (pa_stream_drop(stream) < 0)
+                    return;
             }
         }
 
+        std::mutex control_mutex_;
         AudioCallback callback_;
         AudioCaptureScope scope_ = AudioCaptureScope::Everything;
         std::string target_;
@@ -595,9 +622,10 @@ namespace {
         std::optional<Sandbox> sandbox_;
         std::atomic<bool> running_{false};
         std::thread mix_thread_;
-        SystemAudioMixer mixer_{kPrebufferFrames, kMaxBufferedFrames};
+        sysaudio::detail::CallbackGate inputs_gate_;
 
         bool timed_out_ = false;
+        bool loop_started_ = false;
         pa_threaded_mainloop* loop_ = nullptr;
         pa_context* context_ = nullptr;
         uint32_t sink_index_ = PA_INVALID_INDEX;

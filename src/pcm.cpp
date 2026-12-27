@@ -276,6 +276,8 @@ namespace {
 } // namespace
 
 namespace sysaudio::detail {
+    void warm_up_dsp() noexcept { (void)active_table(); }
+
     const DspTable& scalar_table() noexcept { return kScalarTable; }
 
     SimdBackend select_x86_backend(uint32_t max_leaf,

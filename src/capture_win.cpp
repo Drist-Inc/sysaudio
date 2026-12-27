@@ -24,6 +24,8 @@ using namespace sysaudio;
 #include <algorithm>
 #include <atomic>
 #include <charconv>
+#include <future>
+#include <mutex>
 #include <thread>
 
 #include "platform.hpp"
@@ -116,11 +118,14 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation* op) override {
-        op->GetActivateResult(&activate_hr_, activated_.GetAddressOf());
+        const HRESULT hr = op->GetActivateResult(&activate_hr_, activated_.GetAddressOf());
+        if (FAILED(hr))
+            activate_hr_ = hr;
         SetEvent(event_);
         return S_OK;
     }
 
+    bool valid() const { return event_ != nullptr; }
     bool
     wait(DWORD ms = std::chrono::duration_cast<std::chrono::milliseconds>(sysaudio::kSystemCaptureTimeout).count()) {
         return WaitForSingleObject(event_, ms) == WAIT_OBJECT_0;
@@ -142,34 +147,41 @@ public:
     bool start(AudioCaptureScope scope, const std::string& id, AudioCallback cb) override {
         if (!cb)
             return false;
+        std::lock_guard lock(control_mutex_);
         if (running_) {
             return true;
         }
+        if (thread_.joinable())
+            thread_.join();
         own_audio_excluded_ = false;
-        callback_ = std::move(cb);
-        co_initialized_ = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
-        if (!open(scope, id) || !start_client()) {
-            release_com();
-            return false;
-        }
-        running_ = true;
-        thread_ = std::thread([this] { capture_loop(); });
-        return true;
+        std::promise<bool> startup;
+        auto started = startup.get_future();
+        // GetService, packet access and COM release must stay on the same thread.
+        thread_ = std::thread([this, scope, id, cb = std::move(cb), startup = std::move(startup)]() mutable {
+            const ComScope com;
+            const bool ready = open(scope, id) && start_client();
+            running_ = ready;
+            startup.set_value(ready);
+            if (ready)
+                capture_loop(cb);
+            running_ = false;
+            cleanup_client();
+            framer_.reset();
+        });
+        if (started.get())
+            return true;
+        thread_.join();
+        return false;
     }
 
     bool own_audio_excluded() const override { return own_audio_excluded_; }
 
     void stop() override {
-        if (!running_) {
-            return;
-        }
+        std::lock_guard lock(control_mutex_);
         running_ = false;
-
         if (thread_.joinable()) {
             thread_.join();
         }
-
-        release_com();
     }
 
 private:
@@ -279,6 +291,8 @@ private:
 
         ComPtr<LoopbackActivationHandler> handler;
         handler.Attach(new LoopbackActivationHandler());
+        if (!handler->valid())
+            return false;
         ComPtr<IActivateAudioInterfaceAsyncOperation> op;
 
         HRESULT hr = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
@@ -339,15 +353,6 @@ private:
         return true;
     }
 
-    void release_com() {
-        framer_.reset();
-        cleanup_client();
-        if (co_initialized_) {
-            CoUninitialize();
-            co_initialized_ = false;
-        }
-    }
-
     void cleanup_client() {
         if (audio_client_) {
             audio_client_->Stop();
@@ -360,8 +365,7 @@ private:
         }
     }
 
-    void capture_loop() {
-        const ComScope com;
+    void capture_loop(const AudioCallback& callback) {
         while (running_) {
             UINT32 packet_length = 0;
             HRESULT hr = capture_client_->GetNextPacketSize(&packet_length);
@@ -375,26 +379,28 @@ private:
                 DWORD flags = 0;
 
                 hr = capture_client_->GetBuffer(&data, &num_frames, &flags, nullptr, nullptr);
-                if (FAILED(hr)) {
+                if (hr == AUDCLNT_S_BUFFER_EMPTY)
                     break;
-                }
+                if (FAILED(hr))
+                    return;
 
-                if (callback_ && num_frames > 0) {
+                if (num_frames > 0) {
                     if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-                        framer_.push_silence(static_cast<size_t>(num_frames), callback_);
+                        framer_.push_silence(static_cast<size_t>(num_frames), callback);
                     } else {
                         framer_.push(reinterpret_cast<const float*>(data),
                                      static_cast<size_t>(num_frames),
                                      kSystemAudioChannels,
-                                     callback_);
+                                     callback);
                     }
                 }
 
-                capture_client_->ReleaseBuffer(num_frames);
+                if (FAILED(capture_client_->ReleaseBuffer(num_frames)))
+                    return;
 
                 hr = capture_client_->GetNextPacketSize(&packet_length);
                 if (FAILED(hr)) {
-                    break;
+                    return;
                 }
             }
 
@@ -402,10 +408,9 @@ private:
         }
     }
 
-    AudioCallback callback_;
+    std::mutex control_mutex_;
     std::atomic<bool> running_{false};
-    bool own_audio_excluded_ = false;
-    bool co_initialized_ = false;
+    std::atomic<bool> own_audio_excluded_{false};
     ComPtr<IAudioClient> audio_client_;
     ComPtr<IAudioCaptureClient> capture_client_;
     std::thread thread_;

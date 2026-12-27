@@ -13,6 +13,7 @@ using namespace sysaudio;
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
+#include "callback_gate.hpp"
 #include "platform.hpp"
 
 #include <libproc.h>
@@ -20,7 +21,6 @@ using namespace sysaudio;
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -293,11 +293,11 @@ namespace {
 
 @interface SysAudioStreamOutput : NSObject <SCStreamOutput>
 - (instancetype)initWithCallback:(SystemAudioCapture::AudioCallback)callback;
+- (void)detach;
 @end
 
 @implementation SysAudioStreamOutput {
     SystemAudioCapture::AudioCallback _callback;
-    std::vector<uint8_t> _listStorage;
     SystemAudioFramer _framer;
 }
 
@@ -305,6 +305,10 @@ namespace {
     if ((self = [super init]))
         _callback = std::move(callback);
     return self;
+}
+
+- (void)detach {
+    _callback = nullptr;
 }
 
 - (void)stream:(SCStream*)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type {
@@ -321,23 +325,15 @@ namespace {
     if (frames == 0)
         return;
 
-    size_t listSize = 0;
-    if (CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sampleBuffer,
-                                                                &listSize,
-                                                                nullptr,
-                                                                0,
-                                                                nullptr,
-                                                                nullptr,
-                                                                0,
-                                                                nullptr) != noErr)
-        return;
-    _listStorage.resize(listSize);
-    auto* list = reinterpret_cast<AudioBufferList*>(_listStorage.data());
+    // The stream requests stereo, either interleaved or one buffer per channel.
+    alignas(AudioBufferList) std::byte storage[offsetof(AudioBufferList, mBuffers) +
+                                               sizeof(AudioBuffer) * sysaudio::kSystemAudioChannels];
+    auto* list = reinterpret_cast<AudioBufferList*>(storage);
     CMBlockBufferRef retained = nullptr;
     if (CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sampleBuffer,
                                                                 nullptr,
                                                                 list,
-                                                                listSize,
+                                                                sizeof(storage),
                                                                 nullptr,
                                                                 nullptr,
                                                                 0,
@@ -419,7 +415,7 @@ namespace {
         [stream_ removeStreamOutput:output_ type:SCStreamOutputTypeScreen error:nil];
         [stream_ removeStreamOutput:output_ type:SCStreamOutputTypeAudio error:nil];
         [stream_ release];
-        dispatch_sync_f(queue_, nullptr, [](void*) {});
+        dispatch_sync_f(queue_, output_, [](void* data) { [(SysAudioStreamOutput*)data detach]; });
         [output_ release];
         dispatch_release(queue_);
     }
@@ -506,16 +502,15 @@ namespace {
             if (converter_)
                 AudioConverterDispose(converter_);
         }
-        void set_rate(int rate_hz) noexcept;
+        void set_rate(int rate_hz);
         void receive(const AudioBufferList& input);
         void detach();
 
     private:
         void resample(size_t chunk);
 
-        std::mutex mutex_;
+        sysaudio::detail::CallbackGate gate_;
         SystemAudioCapture::AudioCallback callback_;
-        std::atomic<int> rate_hz_{0};
         int input_rate_hz_ = 0;
         AudioConverterRef converter_ = nullptr;
         std::vector<float> pending_;
@@ -527,16 +522,45 @@ namespace {
     TapReceiver::TapReceiver(SystemAudioCapture::AudioCallback callback)
         : callback_(std::move(callback)) {}
 
-    void TapReceiver::set_rate(int rate_hz) noexcept { rate_hz_.store(rate_hz, std::memory_order_relaxed); }
+    void TapReceiver::set_rate(int rate) {
+        if (rate == input_rate_hz_)
+            return;
+        std::lock_guard lock(gate_);
+        pending_frames_ = 0;
+        framer_.reset();
+        if (converter_)
+            AudioConverterDispose(converter_);
+        converter_ = nullptr;
+        input_rate_hz_ = 0;
+        if (rate < 8000 || rate > 384000)
+            return;
+        if (rate != kSampleRateHz) {
+            AudioStreamBasicDescription from{static_cast<double>(rate),
+                                             kAudioFormatLinearPCM,
+                                             kAudioFormatFlagsNativeFloatPacked,
+                                             8,
+                                             1,
+                                             8,
+                                             2,
+                                             32,
+                                             0};
+            auto to = from;
+            to.mSampleRate = kSampleRateHz;
+            if (AudioConverterNew(&from, &to, &converter_) != noErr)
+                return;
+            pending_.resize(static_cast<size_t>(rate / 100) * 2);
+        }
+        input_rate_hz_ = rate;
+    }
 
     void TapReceiver::detach() {
-        std::scoped_lock lock(mutex_);
+        std::lock_guard lock(gate_);
         callback_ = nullptr;
     }
 
     void TapReceiver::receive(const AudioBufferList& input) {
-        std::scoped_lock lock(mutex_);
-        if (!callback_ || input.mNumberBuffers == 0)
+        std::unique_lock lock(gate_, std::try_to_lock);
+        if (!lock || !input_rate_hz_ || !callback_ || input.mNumberBuffers == 0)
             return;
         const bool planar = input.mNumberBuffers > 1;
         const size_t stride = planar ? 1 : input.mBuffers[0].mNumberChannels;
@@ -551,39 +575,11 @@ namespace {
                 return;
             sources[channel] = static_cast<const float*>(buffer.mData) + (planar ? 0 : std::min(channel, stride - 1));
         }
-        const int rate = rate_hz_.load(std::memory_order_relaxed);
-        if (rate < 8000 || rate > 384000)
-            return;
-        const size_t chunk = static_cast<size_t>(rate / 100);
-        if (rate != input_rate_hz_) {
-            pending_frames_ = 0;
-            framer_.reset();
-            if (converter_)
-                AudioConverterDispose(converter_);
-            converter_ = nullptr;
-            input_rate_hz_ = 0;
-            if (rate != kSampleRateHz) {
-                AudioStreamBasicDescription from{static_cast<double>(rate),
-                                                 kAudioFormatLinearPCM,
-                                                 kAudioFormatFlagsNativeFloatPacked,
-                                                 8,
-                                                 1,
-                                                 8,
-                                                 2,
-                                                 32,
-                                                 0};
-                auto to = from;
-                to.mSampleRate = kSampleRateHz;
-                if (AudioConverterNew(&from, &to, &converter_) != noErr)
-                    return;
-                pending_.resize(chunk * 2);
-            }
-            input_rate_hz_ = rate;
-        }
         if (!converter_) {
             framer_.push(sources, stride, frames, callback_);
             return;
         }
+        const size_t chunk = static_cast<size_t>(input_rate_hz_ / 100);
         for (size_t frame = 0; frame < frames; ++frame) {
             for (size_t c = 0; c < sources.size(); ++c) pending_[pending_frames_ * 2 + c] = sources[c][frame * stride];
             if (++pending_frames_ == chunk) {
@@ -625,18 +621,6 @@ namespace {
         }
     }
 
-    OSStatus deliver(AudioObjectID,
-                     const AudioTimeStamp*,
-                     const AudioBufferList* input,
-                     const AudioTimeStamp*,
-                     AudioBufferList*,
-                     const AudioTimeStamp*,
-                     void* receiver) {
-        if (input)
-            static_cast<TapReceiver*>(receiver)->receive(*input);
-        return noErr;
-    }
-
     class ProcessTap final {
     public:
         ProcessTap(AppSource source,
@@ -645,6 +629,8 @@ namespace {
         ~ProcessTap();
         ProcessTap(const ProcessTap&) = delete;
         ProcessTap& operator=(const ProcessTap&) = delete;
+
+        void detach() { receiver_->detach(); }
 
         static std::shared_ptr<ProcessTap> start(AppSource source, SystemAudioCapture::AudioCallback callback);
         static std::shared_ptr<ProcessTap> start_output(std::string id, SystemAudioCapture::AudioCallback callback);
@@ -666,7 +652,7 @@ namespace {
 
         const AppSource source_;
         const std::optional<std::string> output_;
-        std::unique_ptr<TapReceiver> receiver_;
+        std::shared_ptr<TapReceiver> receiver_;
         dispatch_queue_t const queue_;
         dispatch_semaphore_t const opened_;
         State state_ = State::Opening;
@@ -682,7 +668,7 @@ namespace {
                            std::optional<std::string> output)
         : source_(std::move(source))
         , output_(std::move(output))
-        , receiver_(std::make_unique<TapReceiver>(std::move(callback)))
+        , receiver_(std::make_shared<TapReceiver>(std::move(callback)))
         , queue_(dispatch_queue_create(
               "sysaudio.system-audio-tap",
               dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)))
@@ -697,10 +683,11 @@ namespace {
             Block_release(listener_);
         }
         receiver_->detach();
-        bool released = true;
         if (io_proc_) {
-            released = AudioDeviceStop(aggregate_, io_proc_) == noErr;
-            released = AudioDeviceDestroyIOProcID(aggregate_, io_proc_) == noErr && released;
+            if (state_ == State::Running)
+                AudioDeviceStop(aggregate_, io_proc_);
+            if (AudioDeviceDestroyIOProcID(aggregate_, io_proc_) != noErr)
+                LOG_WARNING() << "system audio: cannot unregister the tap's IO";
         }
         if (aggregate_ != kAudioObjectUnknown)
             AudioHardwareDestroyAggregateDevice(aggregate_);
@@ -711,10 +698,6 @@ namespace {
         [description_ release];
         dispatch_release(opened_);
         dispatch_release(queue_);
-        if (!released) {
-            LOG_WARNING() << "system audio: Core Audio did not release the tap's IO, so its receiver stays behind";
-            (void) receiver_.release();
-        }
     }
 
     std::shared_ptr<ProcessTap> ProcessTap::start(AppSource source, SystemAudioCapture::AudioCallback callback) {
@@ -812,7 +795,15 @@ namespace {
     }
 
     void ProcessTap::open() {
-        OSStatus status = AudioDeviceCreateIOProcID(aggregate_, &deliver, receiver_.get(), &io_proc_);
+        // CoreAudio retains the block for the IO registration, even if unregistering fails.
+        const auto receiver = receiver_;
+        OSStatus status = AudioDeviceCreateIOProcIDWithBlock(
+            &io_proc_, aggregate_, nullptr,
+            ^(const AudioTimeStamp*, const AudioBufferList* input, const AudioTimeStamp*, AudioBufferList*,
+              const AudioTimeStamp*) {
+              if (input)
+                  receiver->receive(*input);
+            });
         if (status != noErr)
             io_proc_ = nullptr;
         else
@@ -883,6 +874,7 @@ namespace {
     private:
         bool start_application(const std::optional<AppSource>& source, AudioCallback cb);
 
+        std::mutex control_mutex_;
         std::unique_ptr<SckAudio> screen_capture_kit_;
         std::shared_ptr<ProcessTap> tap_;
     };
@@ -894,6 +886,7 @@ namespace {
     bool SystemAudioCaptureMac::start(AudioCaptureScope scope, const std::string& id, AudioCallback cb) {
         if (!cb)
             return false;
+        std::lock_guard lock(control_mutex_);
         if (screen_capture_kit_ || tap_)
             return true;
         @autoreleasepool {
@@ -934,7 +927,11 @@ namespace {
 
     void SystemAudioCaptureMac::stop() {
         @autoreleasepool {
+            std::lock_guard lock(control_mutex_);
             screen_capture_kit_.reset();
+            // A queued property listener may still own the tap after stop returns.
+            if (tap_)
+                tap_->detach();
             tap_.reset();
         }
     }

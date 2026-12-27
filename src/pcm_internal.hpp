@@ -25,6 +25,7 @@ namespace sysaudio::detail {
         float (*peak_abs_f32)(const float* in, size_t count) noexcept;
     };
 
+    void warm_up_dsp() noexcept;
     const DspTable& scalar_table() noexcept;
 
 #ifdef SYSAUDIO_HAS_BASELINE_BACKEND

@@ -2,13 +2,16 @@
 
 #ifdef __APPLE__
 
+#include "callback_gate.hpp"
 #include "platform.hpp"
 
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/AudioHardware.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -210,6 +213,10 @@ namespace {
 
         bool start_input(std::string_view device_id, AudioStreamConfig config, CaptureCallback cb) override {
             std::lock_guard lock(control_mutex_);
+            if (!cb || !config.valid()) {
+                return false;
+            }
+            stop_input_locked();
             return start_input_locked(device_id, config, std::move(cb));
         }
 
@@ -227,13 +234,17 @@ namespace {
             if (!input_running_.load(std::memory_order_acquire)) {
                 return true;
             }
-            auto saved_cb = input_callback_;
-            const auto saved_cfg = input_config_;
-            return start_input_locked(normalized, saved_cfg, std::move(saved_cb));
+            // Drain the audio thread before moving a potentially mutable callback.
+            auto saved_cb = stop_input_locked();
+            return start_input_locked(normalized, input_config_, std::move(saved_cb));
         }
 
         bool start_output(std::string_view device_id, AudioStreamConfig config, PlayoutCallback cb) override {
             std::lock_guard lock(control_mutex_);
+            if (!cb || !config.valid()) {
+                return false;
+            }
+            stop_output_locked();
             return start_output_locked(device_id, config, std::move(cb));
         }
 
@@ -251,9 +262,8 @@ namespace {
             if (!output_running_.load(std::memory_order_acquire)) {
                 return true;
             }
-            auto saved_cb = output_callback_;
-            const auto saved_cfg = output_config_;
-            return start_output_locked(normalized, saved_cfg, std::move(saved_cb));
+            auto saved_cb = stop_output_locked();
+            return start_output_locked(normalized, output_config_, std::move(saved_cb));
         }
 
         uint32_t capture_delay_ms() const override { return input_delay_ms_.load(std::memory_order_relaxed); }
@@ -291,6 +301,85 @@ namespace {
         std::string backend_name() const override { return "coreaudio"; }
 
     private:
+        struct RenderContext {
+            std::atomic<bool> claimed{false};
+            sysaudio::detail::CallbackGate gate;
+            CoreAudioDeviceEngine* engine = nullptr;
+            AudioComponentInstance unit = nullptr;
+
+            bool initialized = false;
+            bool started = false;
+
+            static RenderContext* open() {
+                // Reserve a retirement slot before opening. Never evict a live callback target.
+                static std::array<RenderContext, 64> slots;
+                for (auto& slot : slots) {
+                    if (slot.claimed.exchange(true, std::memory_order_acquire))
+                        continue;
+                    slot.unit = create_hal_unit();
+                    if (slot.unit)
+                        return &slot;
+                    slot.claimed.store(false, std::memory_order_release);
+                    return nullptr;
+                }
+                LOG_ERROR() << "CoreAudio unit slots exhausted";
+                return nullptr;
+            }
+
+            OSStatus start(CoreAudioDeviceEngine* owner) {
+                {
+                    std::lock_guard lock(gate);
+                    engine = owner;
+                    started = true;
+                }
+                return AudioOutputUnitStart(unit);
+            }
+
+            void close(bool retry) {
+                // Drain the current render before touching the unit. Late renders cannot enter.
+                std::lock_guard lock(gate);
+                engine = nullptr;
+                if (started) {
+                    const auto status = AudioOutputUnitStop(unit);
+                    if (status == noErr)
+                        started = false;
+                    else if (!retry)
+                        LOG_WARNING() << "AudioOutputUnitStop failed: " << status;
+                }
+                if (initialized) {
+                    const auto status = AudioUnitUninitialize(unit);
+                    if (status == noErr)
+                        started = initialized = false;
+                    else if (!retry)
+                        LOG_WARNING() << "AudioUnitUninitialize failed: " << status;
+                }
+                if (const auto status = AudioComponentInstanceDispose(unit); status != noErr) {
+                    if (!retry)
+                        LOG_ERROR() << "AudioComponentInstanceDispose failed, retrying: " << status;
+                    return;
+                }
+                started = initialized = false;
+                unit = nullptr;
+            }
+
+            void retire(bool retry = false) {
+                close(retry);
+                if (!unit) {
+                    claimed.store(false, std::memory_order_release);
+                    return;
+                }
+                // One pending retry per retired slot, always off the render thread.
+                dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (retry ? 30 : 1) * NSEC_PER_SEC),
+                                 dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), this, [](void* data) {
+                                     static_cast<RenderContext*>(data)->retire(true);
+                                 });
+            }
+        };
+
+        struct RetireUnit {
+            void operator()(RenderContext* context) const noexcept { context->retire(); }
+        };
+
         static AudioComponentInstance create_hal_unit() {
             AudioComponentDescription desc{};
             desc.componentType = kAudioUnitType_Output;
@@ -308,25 +397,20 @@ namespace {
         }
 
         bool start_input_locked(std::string_view device_id, AudioStreamConfig config, CaptureCallback cb) {
-            if (!cb || !config.valid()) {
-                return false;
-            }
-            stop_input_locked();
-
             const AudioDeviceID hw_dev = resolve_hw_device(AudioDirection::Input, device_id);
             if (hw_dev == kAudioObjectUnknown) {
                 return false;
             }
 
-            AudioComponentInstance unit = create_hal_unit();
-            if (!unit) {
+            input_.reset(RenderContext::open());
+            if (!input_)
                 return false;
-            }
+            const auto unit = input_->unit;
 
             const UInt32 enable_io = 1;
             const UInt32 disable_io = 0;
             const AudioStreamBasicDescription asbd = make_pcm16_asbd(config);
-            AURenderCallbackStruct cb_struct{&on_input_render, this};
+            AURenderCallbackStruct cb_struct{&on_input_render, input_.get()};
 
             UInt32 max_frames = kMinRenderSliceFrames;
             UInt32 max_frames_size = sizeof(max_frames);
@@ -381,13 +465,13 @@ namespace {
                 status = AudioUnitInitialize(unit);
             }
             if (status != noErr) {
-                AudioComponentInstanceDispose(unit);
+                input_.reset();
                 return false;
             }
 
+            input_->initialized = true;
             if (!input_framer_.configure(config)) {
-                AudioUnitUninitialize(unit);
-                AudioComponentInstanceDispose(unit);
+                input_.reset();
                 return false;
             }
 
@@ -401,49 +485,38 @@ namespace {
             input_overruns_.store(0, std::memory_order_relaxed);
             input_delay_ms_.store(
                 query_device_delay_ms(hw_dev, AudioDirection::Input, config.sample_rate_hz), std::memory_order_relaxed);
-            input_unit_ = unit;
             input_running_.store(true, std::memory_order_release);
 
-            if (AudioOutputUnitStart(unit) != noErr) {
+            if (input_->start(this) != noErr) {
                 stop_input_locked();
                 return false;
             }
             return true;
         }
 
-        void stop_input_locked() {
+        CaptureCallback stop_input_locked() {
             input_running_.store(false, std::memory_order_release);
-            if (input_unit_) {
-                AudioOutputUnitStop(input_unit_);
-                AudioUnitUninitialize(input_unit_);
-                AudioComponentInstanceDispose(input_unit_);
-                input_unit_ = nullptr;
-            }
+            input_.reset();
             input_framer_.reset();
-            input_callback_ = nullptr;
             input_delay_ms_.store(0, std::memory_order_relaxed);
+            return std::exchange(input_callback_, {});
         }
 
         bool start_output_locked(std::string_view device_id, AudioStreamConfig config, PlayoutCallback cb) {
-            if (!cb || !config.valid()) {
-                return false;
-            }
-            stop_output_locked();
-
             const AudioDeviceID hw_dev = resolve_hw_device(AudioDirection::Output, device_id);
             if (hw_dev == kAudioObjectUnknown) {
                 return false;
             }
 
-            AudioComponentInstance unit = create_hal_unit();
-            if (!unit) {
+            output_.reset(RenderContext::open());
+            if (!output_)
                 return false;
-            }
+            const auto unit = output_->unit;
 
             const UInt32 enable_io = 1;
             const UInt32 disable_io = 0;
             const AudioStreamBasicDescription asbd = make_pcm16_asbd(config);
-            AURenderCallbackStruct cb_struct{&on_output_render, this};
+            AURenderCallbackStruct cb_struct{&on_output_render, output_.get()};
 
             OSStatus status = AudioUnitSetProperty(
                 unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &enable_io, sizeof(enable_io));
@@ -479,13 +552,13 @@ namespace {
                 status = AudioUnitInitialize(unit);
             }
             if (status != noErr) {
-                AudioComponentInstanceDispose(unit);
+                output_.reset();
                 return false;
             }
 
+            output_->initialized = true;
             if (!output_framer_.configure(config)) {
-                AudioUnitUninitialize(unit);
-                AudioComponentInstanceDispose(unit);
+                output_.reset();
                 return false;
             }
 
@@ -498,28 +571,22 @@ namespace {
             output_underruns_.store(0, std::memory_order_relaxed);
             output_delay_ms_.store(
                 query_device_delay_ms(hw_dev, AudioDirection::Output, config.sample_rate_hz), std::memory_order_relaxed);
-            output_unit_ = unit;
             output_running_.store(true, std::memory_order_release);
 
-            if (AudioOutputUnitStart(unit) != noErr) {
+            if (output_->start(this) != noErr) {
                 stop_output_locked();
                 return false;
             }
             return true;
         }
 
-        void stop_output_locked() {
+        PlayoutCallback stop_output_locked() {
             output_running_.store(false, std::memory_order_release);
             output_hw_device_.store(kAudioObjectUnknown, std::memory_order_release);
-            if (output_unit_) {
-                AudioOutputUnitStop(output_unit_);
-                AudioUnitUninitialize(output_unit_);
-                AudioComponentInstanceDispose(output_unit_);
-                output_unit_ = nullptr;
-            }
+            output_.reset();
             output_framer_.reset();
-            output_callback_ = nullptr;
             output_delay_ms_.store(0, std::memory_order_relaxed);
+            return std::exchange(output_callback_, {});
         }
 
         static OSStatus on_input_render(void* in_ref_con,
@@ -528,8 +595,10 @@ namespace {
                                         UInt32 in_bus_number,
                                         UInt32 in_number_frames,
                                         AudioBufferList*) {
-            auto* self = static_cast<CoreAudioDeviceEngine*>(in_ref_con);
-            if (!self->input_running_.load(std::memory_order_acquire) || !self->input_unit_) {
+            auto& context = *static_cast<RenderContext*>(in_ref_con);
+            std::unique_lock lock(context.gate, std::try_to_lock);
+            auto* self = lock ? context.engine : nullptr;
+            if (!self || !self->input_running_.load(std::memory_order_acquire)) {
                 return noErr;
             }
             if (in_number_frames == 0 || in_number_frames > self->input_render_capacity_frames_) {
@@ -545,7 +614,7 @@ namespace {
             abl.mBuffers[0].mData = self->input_render_buf_.data();
 
             const OSStatus status =
-                AudioUnitRender(self->input_unit_, io_action_flags, in_time_stamp, in_bus_number, in_number_frames, &abl);
+                AudioUnitRender(context.unit, io_action_flags, in_time_stamp, in_bus_number, in_number_frames, &abl);
             if (status != noErr) {
                 self->input_overruns_.fetch_add(1, std::memory_order_relaxed);
                 return status;
@@ -578,8 +647,14 @@ namespace {
                                          UInt32,
                                          UInt32 in_number_frames,
                                          AudioBufferList* io_data) {
-            auto* self = static_cast<CoreAudioDeviceEngine*>(in_ref_con);
             if (!io_data || io_data->mNumberBuffers == 0 || !io_data->mBuffers[0].mData) {
+                return noErr;
+            }
+            auto& context = *static_cast<RenderContext*>(in_ref_con);
+            std::unique_lock lock(context.gate, std::try_to_lock);
+            auto* self = lock ? context.engine : nullptr;
+            if (!self || !self->output_running_.load(std::memory_order_acquire)) {
+                std::memset(io_data->mBuffers[0].mData, 0, io_data->mBuffers[0].mDataByteSize);
                 return noErr;
             }
             const size_t channels = self->output_config_.channels;
@@ -587,10 +662,6 @@ namespace {
             const size_t samples = std::min(static_cast<size_t>(in_number_frames) * channels, max_samples);
             auto* out = static_cast<int16_t*>(io_data->mBuffers[0].mData);
             io_data->mBuffers[0].mDataByteSize = static_cast<UInt32>(samples * sizeof(int16_t));
-            if (!self->output_running_.load(std::memory_order_acquire)) {
-                std::fill_n(out, samples, int16_t{0});
-                return noErr;
-            }
 
             auto pull_10ms = [self](std::span<int16_t> dst) -> size_t {
                 return self->output_callback_(AudioPlayoutRequest{
@@ -607,7 +678,7 @@ namespace {
 
         mutable std::mutex control_mutex_;
 
-        AudioComponentInstance input_unit_ = nullptr;
+        std::unique_ptr<RenderContext, RetireUnit> input_;
         AudioStreamConfig input_config_{};
         CaptureCallback input_callback_;
         std::string input_device_id_;
@@ -620,7 +691,7 @@ namespace {
         std::atomic<uint64_t> input_overruns_{0};
         std::atomic<uint32_t> input_delay_ms_{0};
 
-        AudioComponentInstance output_unit_ = nullptr;
+        std::unique_ptr<RenderContext, RetireUnit> output_;
         AudioStreamConfig output_config_{};
         PlayoutCallback output_callback_;
         std::string output_device_id_;

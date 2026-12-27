@@ -185,6 +185,10 @@ namespace {
                 LOG_ERROR() << "start_input called from PulseAudio callback thread";
                 return false;
             }
+            if (!cb || !config.valid()) {
+                return false;
+            }
+            stop_input_locked();
             return start_input_locked(device_id, config, std::move(cb));
         }
 
@@ -207,7 +211,7 @@ namespace {
             }
             const std::string normalized = is_default_id(device_id) ? std::string{} : std::string(device_id);
             input_device_id_ = normalized;
-            if (!input_running_.load(std::memory_order_acquire) || !loop_ || !context_ || !input_stream_) {
+            if (!input_stream_) {
                 return true;
             }
 
@@ -223,7 +227,8 @@ namespace {
                     }
                     const uint32_t stream_idx = pa_stream_get_index(input_stream_);
                     if (!target.empty() && stream_idx != PA_INVALID_INDEX) {
-                        moved = move_source_output_ml_locked(stream_idx, target, guard);
+                        moved = move_source_output_ml_locked(stream_idx, target, guard) &&
+                                pa_stream_get_state(input_stream_) == PA_STREAM_READY;
                     }
                 }
             }
@@ -231,9 +236,9 @@ namespace {
                 return true;
             }
 
-            auto saved_cb = input_callback_;
-            const auto saved_cfg = input_config_;
-            return start_input_locked(normalized, saved_cfg, std::move(saved_cb));
+            // Drain the audio thread before moving a potentially mutable callback.
+            auto saved_cb = stop_input_locked();
+            return start_input_locked(normalized, input_config_, std::move(saved_cb));
         }
 
         bool start_output(std::string_view device_id, AudioStreamConfig config, PlayoutCallback cb) override {
@@ -242,6 +247,10 @@ namespace {
                 LOG_ERROR() << "start_output called from PulseAudio callback thread";
                 return false;
             }
+            if (!cb || !config.valid()) {
+                return false;
+            }
+            stop_output_locked();
             return start_output_locked(device_id, config, std::move(cb));
         }
 
@@ -264,7 +273,7 @@ namespace {
             }
             const std::string normalized = is_default_id(device_id) ? std::string{} : std::string(device_id);
             output_device_id_ = normalized;
-            if (!output_running_.load(std::memory_order_acquire) || !loop_ || !context_ || !output_stream_) {
+            if (!output_stream_) {
                 return true;
             }
 
@@ -277,7 +286,8 @@ namespace {
                     std::string target = normalized.empty() ? default_sink_name_ : normalized;
                     const uint32_t stream_idx = pa_stream_get_index(output_stream_);
                     if (!target.empty() && stream_idx != PA_INVALID_INDEX) {
-                        moved = move_sink_input_ml_locked(stream_idx, target, guard);
+                        moved = move_sink_input_ml_locked(stream_idx, target, guard) &&
+                                pa_stream_get_state(output_stream_) == PA_STREAM_READY;
                         if (moved) {
                             output_on_default_.store(!default_sink_name_.empty() && target == default_sink_name_,
                                                      std::memory_order_release);
@@ -289,9 +299,8 @@ namespace {
                 return true;
             }
 
-            auto saved_cb = output_callback_;
-            const auto saved_cfg = output_config_;
-            return start_output_locked(normalized, saved_cfg, std::move(saved_cb));
+            auto saved_cb = stop_output_locked();
+            return start_output_locked(normalized, output_config_, std::move(saved_cb));
         }
 
         uint32_t capture_delay_ms() const override { return input_delay_ms_.load(std::memory_order_relaxed); }
@@ -331,8 +340,11 @@ namespace {
         }
 
         bool ensure_connected_locked() {
-            if (loop_ && context_ && pa_context_get_state(context_) == PA_CONTEXT_READY) {
-                return true;
+            if (loop_ && context_) {
+                PaMainloopLock ml_lock(loop_);
+                if (pa_context_get_state(context_) == PA_CONTEXT_READY) {
+                    return true;
+                }
             }
             stop_input_locked();
             stop_output_locked();
@@ -420,10 +432,6 @@ namespace {
         }
 
         bool start_input_locked(std::string_view device_id, AudioStreamConfig config, CaptureCallback cb) {
-            if (!cb || !config.valid()) {
-                return false;
-            }
-            stop_input_locked();
             if (!ensure_connected_locked()) {
                 return false;
             }
@@ -494,7 +502,7 @@ namespace {
             return true;
         }
 
-        void stop_input_locked() {
+        CaptureCallback stop_input_locked() {
             input_stream_active_.store(false, std::memory_order_release);
             input_running_.store(false, std::memory_order_release);
             if (loop_ && loop_started_ && input_stream_) {
@@ -503,15 +511,11 @@ namespace {
                 pa_threaded_mainloop_unlock(loop_);
             }
             input_framer_.reset();
-            input_callback_ = nullptr;
             input_delay_ms_.store(0, std::memory_order_relaxed);
+            return std::exchange(input_callback_, {});
         }
 
         bool start_output_locked(std::string_view device_id, AudioStreamConfig config, PlayoutCallback cb) {
-            if (!cb || !config.valid()) {
-                return false;
-            }
-            stop_output_locked();
             if (!ensure_connected_locked()) {
                 return false;
             }
@@ -567,11 +571,15 @@ namespace {
                                         << pa_strerror(pa_context_errno(context_));
                         }
 
+                        if (ready) {
+                            refresh_server_info_ml_locked(guard);
+                            // Waiting for server info releases the mainloop lock.
+                            ready = pa_stream_get_state(stream) == PA_STREAM_READY;
+                        }
                         if (!ready) {
                             output_stream_active_.store(false, std::memory_order_release);
                             close_stream_ml_locked(output_stream_);
                         } else {
-                            refresh_server_info_ml_locked(guard);
                             update_output_on_default_ml_locked();
                             output_running_.store(true, std::memory_order_release);
                         }
@@ -586,7 +594,7 @@ namespace {
             return true;
         }
 
-        void stop_output_locked() {
+        PlayoutCallback stop_output_locked() {
             output_stream_active_.store(false, std::memory_order_release);
             output_running_.store(false, std::memory_order_release);
             output_on_default_.store(false, std::memory_order_release);
@@ -596,8 +604,8 @@ namespace {
                 pa_threaded_mainloop_unlock(loop_);
             }
             output_framer_.reset();
-            output_callback_ = nullptr;
             output_delay_ms_.store(0, std::memory_order_relaxed);
+            return std::exchange(output_callback_, {});
         }
 
         static void close_stream_ml_locked(pa_stream*& stream) {
@@ -720,8 +728,15 @@ namespace {
             pa_threaded_mainloop_signal(self->loop_, 0);
         }
 
-        static void on_stream_state(pa_stream*, void* data) {
+        static void on_stream_state(pa_stream* stream, void* data) {
             auto* self = static_cast<PulseAudioDeviceEngine*>(data);
+            if (!PA_STREAM_IS_GOOD(pa_stream_get_state(stream))) {
+                if (stream == self->input_stream_) {
+                    self->input_running_.store(false, std::memory_order_release);
+                } else if (stream == self->output_stream_) {
+                    self->output_running_.store(false, std::memory_order_release);
+                }
+            }
             pa_threaded_mainloop_signal(self->loop_, 0);
         }
 
@@ -797,7 +812,9 @@ namespace {
                 } else {
                     self->input_framer_.push_silence(bytes / sample_frame_bytes, emit);
                 }
-                pa_stream_drop(stream);
+                if (pa_stream_drop(stream) < 0) {
+                    break;
+                }
             }
         }
 
@@ -826,7 +843,7 @@ namespace {
             while (remaining >= sample_frame_bytes) {
                 void* buf = nullptr;
                 size_t chunk_bytes = remaining;
-                if (pa_stream_begin_write(stream, &buf, &chunk_bytes) < 0 || !buf || chunk_bytes == 0) {
+                if (pa_stream_begin_write(stream, &buf, &chunk_bytes) < 0 || !buf) {
                     break;
                 }
                 chunk_bytes = std::min(chunk_bytes, remaining);

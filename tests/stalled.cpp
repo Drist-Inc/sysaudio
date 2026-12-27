@@ -21,8 +21,10 @@ int main() {
     assert(listen(fd, 1) == 0);
     assert(setenv("PULSE_SERVER", addr.sun_path, 1) == 0);
     auto capture = sysaudio::SystemAudioCapture::create();
+    auto owner = std::make_shared<int>(0);
     auto start = std::chrono::steady_clock::now();
-    assert(!capture->start(sysaudio::AudioCaptureScope::Everything, "", [](auto) {}));
+    assert(!capture->start(sysaudio::AudioCaptureScope::Everything, "", [owner](auto) {}));
+    assert(owner.use_count() == 1);
     assert(std::chrono::steady_clock::now() - start >= std::chrono::seconds(2));
 
     auto engine = sysaudio::AudioDeviceEngine::create();

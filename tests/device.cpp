@@ -10,12 +10,16 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <mutex>
 #include <new>
 #include <span>
 #include <sysaudio/capture.hpp>
 #include <sysaudio/device.hpp>
 #include <thread>
 #include <vector>
+
+#include "../src/callback_gate.hpp"
+#include "../src/capture_ring.hpp"
 
 using namespace sysaudio;
 
@@ -67,6 +71,138 @@ namespace {
 #endif
 
 namespace {
+
+    void test_callback_gate() {
+        detail::CallbackGate gate;
+        {
+            std::lock_guard control(gate);
+            std::thread audio([&] {
+                ScopedAllocCounter allocs;
+                std::unique_lock attempt(gate, std::try_to_lock);
+                assert(!attempt);
+                assert(allocs.count() == 0);
+            });
+            audio.join();
+        }
+        std::atomic<bool> entered{false};
+        bool finished = false;
+        std::thread render([&] {
+            std::unique_lock attempt(gate, std::try_to_lock);
+            assert(attempt);
+            entered = true;
+            finished = true;
+        });
+        while (!entered)
+            std::this_thread::yield();
+        {
+            std::lock_guard drain(gate);
+            assert(finished);
+        }
+        render.join();
+    }
+
+    void test_capture_ring() {
+        detail::CaptureRing ring;
+        constexpr auto frame = SystemAudioFramer::kSamplesPerFrame;
+        std::array<float, frame> samples{}, out{};
+        samples.fill(0.25f);
+        ScopedAllocCounter allocs;
+        ring.push(samples);
+        ring.mix(out);
+        assert(out.front() == 0.f);
+        ring.push(samples);
+        ring.mix(out);
+        assert(out.front() == 0.25f && out.back() == 0.25f);
+        ring.mix(out);
+        assert(out.front() == 0.5f && out.back() == 0.5f);
+        ring.mix(out);
+        assert(out.front() == 0.5f);
+
+        // Overflow across the wrap point must keep the newest samples in order.
+        constexpr auto capacity = kSystemMaxBufferedFrames * kSystemAudioChannels;
+        std::array<float, capacity> full{};
+        for (size_t i = 0; i < capacity; ++i)
+            full[i] = static_cast<float>(i);
+        ring.push(full);
+        ring.push(samples);
+        std::array<float, capacity> result{};
+        ring.mix(result);
+        assert(std::ranges::equal(std::span(result).first(capacity - frame), std::span(full).subspan(frame)));
+        assert(std::ranges::equal(std::span(result).last(frame), samples));
+
+        std::array<float, capacity + 2> oversized{};
+        for (size_t i = 0; i < oversized.size(); ++i)
+            oversized[i] = static_cast<float>(i);
+        ring.push(samples);
+        ring.push(oversized);
+        result.fill(0.f);
+        ring.mix(result);
+        assert(std::ranges::equal(result, std::span(oversized).last(capacity)));
+        assert(allocs.count() == 0);
+    }
+
+    void test_capture_ring_concurrent() {
+        detail::CaptureRing ring;
+        constexpr auto frame = SystemAudioFramer::kSamplesPerFrame;
+        std::atomic<int> consumed{0};
+        std::thread producer([&] {
+            std::array<float, frame> samples{};
+            // Leave an extra frame so the last read can always re-prime.
+            for (int i = 1; i <= 501; ++i) {
+                while (i > consumed + 4)
+                    std::this_thread::yield();
+                samples.fill(static_cast<float>(i));
+                ring.push(samples);
+            }
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (consumed < 500) {
+            std::array<float, frame> out{};
+            ring.mix(out);
+            if (!out.front()) {
+                assert(std::chrono::steady_clock::now() < deadline);
+                std::this_thread::yield();
+                continue;
+            }
+            const float expected = static_cast<float>(consumed + 1);
+            assert(std::ranges::all_of(out, [expected](float sample) { return sample == expected; }));
+            ++consumed;
+        }
+        producer.join();
+    }
+
+    void test_capture_ring_concurrent_overflow() {
+        detail::CaptureRing ring;
+        constexpr auto frame = SystemAudioFramer::kSamplesPerFrame;
+        constexpr int writes = 500;
+        std::atomic<bool> done{false};
+        std::thread producer([&] {
+            // Publish two frames at a time so even the last write can re-prime the ring.
+            std::array<float, frame * 2> samples{};
+            for (int i = 1; i < writes; i += 2) {
+                std::fill_n(samples.begin(), frame, static_cast<float>(i));
+                std::fill_n(samples.begin() + frame, frame, static_cast<float>(i + 1));
+                ring.push(samples);
+            }
+            done = true;
+        });
+        float last = 0.f;
+        auto consume = [&] {
+            std::array<float, frame> out{};
+            ring.mix(out);
+            assert(std::ranges::all_of(out, [&](float sample) { return sample == out.front(); }));
+            if (out.front() != 0.f) {
+                assert(out.front() > last);
+                last = out.front();
+            }
+        };
+        while (!done)
+            consume();
+        producer.join();
+        for (size_t i = 0; i < kSystemMaxBufferedFrames / kFramesPer10ms; ++i)
+            consume();
+        assert(last == writes);
+    }
 
     void test_config_validation() {
         assert((AudioStreamConfig{48000, 1}).valid());
@@ -327,6 +463,24 @@ namespace {
             std::cout << "live PulseAudio server detected: inputs=" << inputs.size()
                       << " outputs=" << outputs.size() << "\n";
 
+            auto capture = SystemAudioCapture::create();
+            auto owner = std::make_shared<int>(0);
+            for (int i = 0; i < 3; ++i) {
+                std::atomic<int> calls{0};
+                auto on_frame = [owner, &calls](auto samples) {
+                    assert(samples.size() == SystemAudioFramer::kSamplesPerFrame);
+                    ++calls;
+                };
+                assert(capture->start(AudioCaptureScope::Application, "name:sysaudio.test", std::move(on_frame)));
+                for (int tick = 0; tick < 100 && calls < 2; ++tick)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                std::thread stopper([&] { capture->stop(); });
+                capture->stop();
+                stopper.join();
+                assert(calls >= 2);
+                assert(owner.use_count() == 1);
+            }
+
             // Rapid start/stop/hot-switch output lifecycle
             for (int iter = 0; iter < 3; ++iter) {
                 std::atomic<size_t> play_calls{0};
@@ -377,6 +531,25 @@ namespace {
                 engine->stop_input();
                 assert(!engine->input_running());
             }
+
+            if (!outputs.empty()) {
+                struct Source {
+                    int& copies;
+                    explicit Source(int& count) : copies(count) {}
+                    Source(const Source& other) : copies(other.copies) { ++copies; }
+                    size_t operator()(AudioPlayoutRequest) { return 0; }
+                };
+                int copies = 0;
+                assert(engine->start_output("default", {48000, 2}, Source(copies)));
+                assert(!engine->start_output("", {0, 2}, Source(copies)));
+                assert(engine->output_running());
+                const int before = copies;
+                // A server may reroute the reopened stream to its default sink.
+                const bool switched = engine->set_output_device("sysaudio.nonexistent.sink");
+                assert(engine->output_running() == switched);
+                assert(copies == before);
+                engine->stop_output();
+            }
         } else {
             std::cout << "PulseAudio server absent/stalled; verifying graceful failure\n";
             for (int iter = 0; iter < 3; ++iter) {
@@ -396,6 +569,10 @@ namespace {
 } // namespace
 
 int main() {
+    test_callback_gate();
+    test_capture_ring();
+    test_capture_ring_concurrent();
+    test_capture_ring_concurrent_overflow();
     test_config_validation();
     test_input_framer_chunk_sizes();
     test_output_framer_chunk_sizes_and_zero_fill();
