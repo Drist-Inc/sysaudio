@@ -1,0 +1,21 @@
+# Declarative binary ISA purity policy for sysaudio (consumed by simd-verify).
+
+[x86_64]
+
+[[x86_64.tu]]
+match = "pcm_avx512.cpp.o"
+require = ["vzeroupper"]
+forbid = ["avx512bw", "avx512dq", "legacy_sse"]
+
+[[x86_64.tu]]
+match = "pcm_avx2.cpp.o"
+require = ["vzeroupper"]
+forbid = ["evex", "avx512f_vl", "avx512bw", "avx512dq", "avx512", "legacy_sse"]
+
+[[x86_64.tu]]
+match = "pcm_baseline.cpp.o"
+forbid = ["post_sse2", "vex", "evex", "avx512bw", "avx512dq"]
+
+[[x86_64.tu]]
+match = "pcm.cpp.o"
+forbid = ["post_sse2", "vex", "evex", "avx512bw", "avx512dq"]
