@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 TESTS_DIR = Path(__file__).resolve().parent
-VENDOR_DIR = TESTS_DIR / "_vendor"
+VENDOR_DIR = TESTS_DIR / "_vendor" / "simd-verify" / "src"
 if str(VENDOR_DIR) not in sys.path:
     sys.path.append(str(VENDOR_DIR))
 
